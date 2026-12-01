@@ -2,8 +2,8 @@ import Router from './router/Router.tsx';
 
 import { Container, CssBaseline, PaletteMode, ThemeProvider, createTheme } from '@mui/material';
 import { DuckDBAccessMode, DuckDBConfig } from '@duckdb/duckdb-wasm';
+import { initializeDuckDb, runQuery } from 'duckdb-wasm-kit';
 import { useEffect, useState } from 'react';
-import { initializeDuckDb } from 'duckdb-wasm-kit';
 
 import GlobalAppBar from './components/GlobalAppBar.tsx';
 import GlobalAppDrawer from './components/GlobalAppDrawer.tsx';
@@ -37,7 +37,10 @@ function App() {
 
     useEffect(() => {
         const setupApplication = async () => {
-            await initializeDuckDb({ config: duckDbConfig, debug: false });
+            const db = await initializeDuckDb({ config: duckDbConfig, debug: false });
+            // Pre-warm CURRENT_DATE (ICU/date init) before Home fires concurrent date queries,
+            // avoiding a DuckDB WASM 2.0.1 memory access out of bounds trap on first load.
+            await runQuery(db, 'SELECT CURRENT_DATE');
             setLoading(false);
         };
 

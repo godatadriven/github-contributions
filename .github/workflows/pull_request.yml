@@ -14,10 +14,10 @@ jobs:
     name: Run Soda Scan
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Download duckdb
-        uses: dawidd6/action-download-artifact@v19
+        uses: dawidd6/action-download-artifact@v21
         with:
           name: ${{ env.DUCKDB_PATH }}
           workflow: dbt.yml
