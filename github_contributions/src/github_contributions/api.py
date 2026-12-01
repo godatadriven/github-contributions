@@ -12,6 +12,24 @@ GITHUB_GRAPHQL_URL = f"{GITHUB_API_BASE_URL}/graphql"
 DEFAULT_AGENT_ENRICHMENT_SINCE: Optional[str] = None
 GRAPHQL_BATCH_SIZE = 50
 
+PR_METADATA_QUERY = """
+query($ids: [ID!]!) {
+  rateLimit { cost remaining resetAt }
+  nodes(ids: $ids) {
+    ... on PullRequest {
+      id
+      createdAt
+      author {
+        login
+        avatarUrl
+        url
+        ... on User { id databaseId isSiteAdmin }
+      }
+    }
+  }
+}
+"""
+
 PR_AGENT_ENRICHMENT_QUERY = """
 query($ids: [ID!]!) {
   rateLimit {
@@ -907,6 +925,117 @@ def graphql_request(
             continue
 
         return payload
+
+
+def verify_pull_request_metadata(
+    prs_df: pd.DataFrame,
+    authors: set[str],
+    headers: dict[str, str],
+    deadline: Optional[float] = None,
+    max_wait_seconds: Optional[float] = None,
+    batch_size: int = GRAPHQL_BATCH_SIZE,
+) -> pd.DataFrame:
+    """Verify PR authors and creation dates before accepting search results."""
+    if prs_df.empty:
+        return prs_df
+    result = prs_df.copy()
+    if "pr_metadata_verified" not in result.columns:
+        result["pr_metadata_verified"] = ""
+    indices = result.index[result["pr_metadata_verified"].fillna("") != "true"].tolist()
+    if indices:
+        for column in ("user_id", "user_site_admin"):
+            if column in result.columns:
+                result[column] = result[column].astype(object)
+    logger = logging.getLogger(__name__)
+    for start in range(0, len(indices), batch_size):
+        batch = indices[start : start + batch_size]
+        ids = [
+            result.at[index, "node_id"]
+            if isinstance(result.at[index, "node_id"], str)
+            else ""
+            for index in batch
+        ]
+        if any(not node_id for node_id in ids):
+            raise ValueError("Cannot verify pull request metadata without a node ID")
+        payload = graphql_request(
+            query=PR_METADATA_QUERY,
+            variables={"ids": ids},
+            headers=headers,
+            deadline=deadline,
+            max_wait_seconds=max_wait_seconds,
+        )
+        if payload.get("errors"):
+            raise RuntimeError(f"Pull request metadata lookup failed: {payload['errors']}")
+        data = payload.get("data") or {}
+        nodes = data.get("nodes")
+        if not isinstance(nodes, list) or len(nodes) != len(batch):
+            raise RuntimeError("Pull request metadata lookup returned incomplete results")
+        for index, node_id, node in zip(batch, ids, nodes):
+            if not isinstance(node, dict) or node.get("id") != node_id:
+                raise RuntimeError(f"Pull request metadata unavailable for node {node_id}")
+            author = node.get("author") or {}
+            login = author.get("login")
+            created_at = node.get("createdAt")
+            if not isinstance(login, str) or not login or not isinstance(created_at, str) or not created_at:
+                raise RuntimeError(f"Pull request author or creation date unavailable for node {node_id}")
+            result.at[index, "pr_author_login"] = login
+            result.at[index, "created_at"] = created_at
+            current_login = result.at[index, "user_login"]
+            current_login = current_login if isinstance(current_login, str) else ""
+            signals = result.at[index, "agent_signals"]
+            signals = signals if isinstance(signals, str) else ""
+            attributed_agent = (
+                login.lower() == "copilot"
+                and current_login.lower() in authors
+                and "copilot_author" in signals.split(",")
+            )
+            if not attributed_agent:
+                if login.lower() in authors and current_login.lower() != login.lower():
+                    # The issue creator and PR author can be different users.
+                    user_id = author.get("databaseId")
+                    if user_id is None or not author.get("id"):
+                        raise RuntimeError(f"Pull request author identity unavailable for node {node_id}")
+                    base = f"{GITHUB_API_BASE_URL}/users/{login}"
+                    fields = {
+                        "user_id": user_id,
+                        "user_node_id": author["id"],
+                        "user_avatar_url": author.get("avatarUrl", ""),
+                        "user_gravatar_id": "",
+                        "user_url": base,
+                        "user_html_url": author.get("url", ""),
+                        "user_followers_url": f"{base}/followers",
+                        "user_following_url": f"{base}/following{{/other_user}}",
+                        "user_gists_url": f"{base}/gists{{/gist_id}}",
+                        "user_starred_url": f"{base}/starred{{/owner}}{{/repo}}",
+                        "user_subscriptions_url": f"{base}/subscriptions",
+                        "user_organizations_url": f"{base}/orgs",
+                        "user_repos_url": f"{base}/repos",
+                        "user_events_url": f"{base}/events{{/privacy}}",
+                        "user_received_events_url": f"{base}/received_events",
+                        "user_type": "User",
+                        "user_site_admin": author.get("isSiteAdmin", False),
+                    }
+                    for column, value in fields.items():
+                        if column in result.columns:
+                            result.at[index, column] = value
+                result.at[index, "user_login"] = login
+            result.at[index, "pr_metadata_verified"] = "true"
+
+        rate_limit = data.get("rateLimit") or {}
+        remaining = rate_limit.get("remaining")
+        if start + batch_size < len(indices) and remaining is not None and remaining <= max(rate_limit.get("cost") or 1, 1):
+            _sleep_within_budget(
+                _parse_reset_at_wait_seconds(rate_limit.get("resetAt")),
+                reason="GitHub GraphQL API rate limit reset",
+                deadline=deadline,
+                max_wait_seconds=max_wait_seconds,
+            )
+
+    tracked = result["user_login"].astype("string").str.lower().isin(authors)
+    excluded = int((~tracked).sum())
+    if excluded:
+        logger.warning("Excluding %d PR(s) not attributed to a tracked author.", excluded)
+    return result.loc[tracked].copy()
 
 
 def _match_agent_coauthor(text: str) -> list[str]:

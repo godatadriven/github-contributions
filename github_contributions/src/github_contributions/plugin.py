@@ -255,7 +255,17 @@ class Plugin(BasePlugin):
         -------
         out - pd.DataFrame
         """
+        author_logins = {author.lower() for author in authors}
         prs_df = self._duckdb_src_pull_requests_df
+        if not prs_df.empty:
+            prs_df = github_api.verify_pull_request_metadata(
+                prs_df, author_logins, self.headers,
+                deadline=self._deadline, max_wait_seconds=self._max_wait_seconds,
+            )
+            updates = prs_df.groupby("user_login")["updated_at"].max()
+            self._duckdb_known_author_updates = {
+                login.lower(): updated_at for login, updated_at in updates.items()
+            }
         repos_df = self._duckdb_src_repositories_df
         known_repos = set(repos_df["full_name"].dropna().tolist())
         known_pr_updates: dict[Any, str] = {}
@@ -318,6 +328,15 @@ class Plugin(BasePlugin):
                         page_df = page_df.loc[mask]
                         if page_df.empty:
                             continue
+                    page_df = github_api._prep_and_concat_dfs(
+                        pd.DataFrame(columns=DEFAULT_PR_COLUMNS), page_df
+                    )
+                    page_df = github_api.verify_pull_request_metadata(
+                        page_df, author_logins, self.headers,
+                        deadline=self._deadline, max_wait_seconds=self._max_wait_seconds,
+                    )
+                    if page_df.empty:
+                        continue
                     page_repos = extract_repositories_from_pull_requests(page_df)
                     missing_repos = sorted(
                         repo

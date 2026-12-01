@@ -168,6 +168,7 @@ def test_plugin_keeps_prs_and_repos_consistent_on_early_stop():
     with (
         mock.patch("github_contributions.api.iter_author_pull_requests", side_effect=fake_iter_prs),
         mock.patch("github_contributions.api.fetch_single_repository", side_effect=fake_fetch_repo),
+        mock.patch("github_contributions.api.verify_pull_request_metadata", side_effect=lambda df, *args, **kwargs: df),
     ):
         prs_df = plugin._pull_requests_to_df({"alice", "bob", "charlie"})
         repos_df = plugin._repositories_to_df()
@@ -263,6 +264,7 @@ def test_plugin_saves_completed_pages_of_in_progress_author_on_early_stop():
     with (
         mock.patch("github_contributions.api.iter_author_pull_requests", side_effect=fake_iter_prs),
         mock.patch("github_contributions.api.fetch_single_repository", side_effect=fake_fetch_repo),
+        mock.patch("github_contributions.api.verify_pull_request_metadata", side_effect=lambda df, *args, **kwargs: df),
     ):
         prs_df = plugin._pull_requests_to_df({"alice"})
         repos_df = plugin._repositories_to_df()
@@ -837,6 +839,7 @@ def test_plugin_batches_nearby_watermark_authors_and_skips_known_prs():
     with (
         mock.patch("github_contributions.api.requests.get", side_effect=fake_get),
         mock.patch("github_contributions.api.fetch_single_repository", side_effect=fake_fetch_repo) as mock_repo,
+        mock.patch("github_contributions.api.verify_pull_request_metadata", side_effect=lambda df, *args, **kwargs: df),
     ):
         prs_df = plugin._pull_requests_to_df({"alice", "bob"})
 
@@ -851,6 +854,193 @@ def test_plugin_batches_nearby_watermark_authors_and_skips_known_prs():
         max_wait_seconds=plugin._max_wait_seconds,
     )
     assert list(prs_df["id"]) == [1, 2, 3]
+
+
+def test_plugin_verifies_search_results_and_restored_rows(caplog):
+    Plugin = _import_plugin_class()
+    plugin = Plugin()
+    plugin.initialize({"fetch_timeout_seconds": 300})
+    plugin._duckdb_src_pull_requests_df = pd.DataFrame(
+        [
+            {
+                **{col: "" for col in DEFAULT_PR_COLUMNS},
+                "id": 1,
+                "html_url": "https://github.com/org/old/pull/1",
+                "user_login": "ALICE",
+                "node_id": "PR_1",
+                "updated_at": "2026-01-01T00:00:00Z",
+            },
+            {
+                **{col: "" for col in DEFAULT_PR_COLUMNS},
+                "id": 2,
+                "html_url": "https://github.com/org/old/pull/2",
+                "user_login": "untracked",
+                "node_id": "PR_2",
+                "updated_at": "2026-01-01T00:00:00Z",
+            },
+        ]
+    )
+    plugin._duckdb_src_repositories_df = pd.DataFrame(
+        [{**{col: "" for col in DEFAULT_REPO_COLUMNS}, "full_name": "org/old"}]
+    )
+    page = pd.DataFrame(
+        [
+            {"id": 3, "node_id": "PR_3", "html_url": "https://github.com/org/new/pull/3", "user.login": "Alice"},
+            {
+                "id": 4,
+                "node_id": "PR_4",
+                "html_url": "https://github.com/org/new/pull/4",
+                "user.login": "untracked",
+            },
+            {
+                "id": 5,
+                "node_id": "PR_5",
+                "html_url": "https://github.com/org/other/pull/5",
+                "user.login": "alice",
+            },
+        ]
+    )
+    def fake_graphql(query, variables, headers, **kwargs):
+        nodes = []
+        for node_id in variables["ids"]:
+            login = "outsider" if node_id == "PR_5" else "alice"
+            nodes.append({
+                "id": node_id,
+                "createdAt": "2024-01-01T00:00:00Z",
+                "author": {"login": login, "id": "U_alice", "databaseId": 123},
+            })
+        return {"data": {"nodes": nodes}}
+
+    with (
+        mock.patch("github_contributions.api.iter_author_pull_requests", return_value=iter([page])),
+        mock.patch("github_contributions.api.graphql_request", side_effect=fake_graphql),
+        mock.patch(
+            "github_contributions.api.fetch_single_repository",
+            return_value=pd.DataFrame([{"id": 999, "full_name": "org/new"}]),
+        ) as fetch_repo,
+        mock.patch("github_contributions.api.enrich_pull_requests_agent_signals", side_effect=lambda prs_df, **kwargs: prs_df),
+    ):
+        prs = plugin._pull_requests_to_df({"alice"})
+
+    assert list(prs["id"]) == [1, 2, 3, 4]
+    assert list(prs["user_login"]) == ["alice", "alice", "alice", "alice"]
+    assert set(prs["created_at"]) == {"2024-01-01T00:00:00Z"}
+    assert set(prs["pr_metadata_verified"]) == {"true"}
+    fetch_repo.assert_called_once()
+    assert fetch_repo.call_args.kwargs["repository"] == "org/new"
+    assert "Excluding 1 PR(s)" in caplog.text
+
+
+def test_plugin_keeps_tracked_author_returned_by_another_author_search():
+    Plugin = _import_plugin_class()
+    plugin = Plugin()
+    plugin.initialize({})
+    page = pd.DataFrame([{
+        "id": 1,
+        "node_id": "PR_1",
+        "html_url": "https://github.com/org/repo/pull/1",
+        "user.login": "BOB",
+    }])
+
+    def fake_iter(author, **kwargs):
+        if author == "alice":
+            yield page
+
+    with (
+        mock.patch("github_contributions.api.iter_author_pull_requests", side_effect=fake_iter),
+        mock.patch("github_contributions.api.verify_pull_request_metadata", side_effect=lambda df, *args, **kwargs: df),
+        mock.patch(
+            "github_contributions.api.fetch_single_repository",
+            return_value=pd.DataFrame([{"id": 1, "full_name": "org/repo"}]),
+        ),
+        mock.patch("github_contributions.api.enrich_pull_requests_agent_signals", side_effect=lambda prs_df, **kwargs: prs_df),
+    ):
+        prs = plugin._pull_requests_to_df({"alice", "bob"})
+
+    assert list(prs["user_login"]) == ["BOB"]
+
+
+def test_verify_metadata_preserves_attributed_copilot_and_skips_verified():
+    df = pd.DataFrame([
+        {
+            "node_id": "PR_bot",
+            "user_login": "alice",
+            "created_at": "old",
+            "pr_author_login": "Copilot",
+            "agent_signals": "copilot_author",
+            "pr_metadata_verified": "",
+        },
+        {
+            "node_id": "PR_verified",
+            "user_login": "alice",
+            "created_at": "2024-01-01T00:00:00Z",
+            "pr_author_login": "alice",
+            "agent_signals": "",
+            "pr_metadata_verified": "true",
+        },
+    ])
+    payload = {"data": {"nodes": [{
+        "id": "PR_bot",
+        "createdAt": "2025-01-01T00:00:00Z",
+        "author": {"login": "Copilot"},
+    }]}}
+    with mock.patch("github_contributions.api.graphql_request", return_value=payload) as query:
+        result = api.verify_pull_request_metadata(df, {"alice"}, {})
+    assert query.call_args.kwargs["variables"]["ids"] == ["PR_bot"]
+    assert list(result["user_login"]) == ["alice", "alice"]
+    assert result.iloc[0]["created_at"] == "2025-01-01T00:00:00Z"
+    assert result.iloc[0]["pr_author_login"] == "Copilot"
+
+
+@pytest.mark.parametrize("payload", [
+    {"errors": [{"message": "failed"}], "data": {"nodes": [None]}},
+    {"data": {"nodes": [None]}},
+    {"data": {"nodes": []}},
+])
+def test_verify_metadata_fails_without_losing_unverified_records(payload):
+    df = pd.DataFrame([{
+        "node_id": "PR_1",
+        "user_login": "alice",
+        "pr_author_login": "",
+        "agent_signals": "",
+        "created_at": "old",
+    }])
+    with mock.patch("github_contributions.api.graphql_request", return_value=payload):
+        with pytest.raises(RuntimeError, match="metadata"):
+            api.verify_pull_request_metadata(df, {"alice"}, {})
+    assert df.iloc[0]["created_at"] == "old"
+    assert "pr_metadata_verified" not in df.columns
+
+
+def test_plugin_preserves_verified_data_when_metadata_budget_is_exhausted():
+    Plugin = _import_plugin_class()
+    plugin = Plugin()
+    plugin.initialize({})
+    plugin._duckdb_src_pull_requests_df = pd.DataFrame([{
+        **{col: "" for col in DEFAULT_PR_COLUMNS},
+        "id": 1,
+        "node_id": "PR_old",
+        "user_login": "alice",
+        "updated_at": "2025-01-01T00:00:00Z",
+        "html_url": "https://github.com/org/repo/pull/1",
+        "pr_metadata_verified": "true",
+    }])
+    page = pd.DataFrame([{
+        "id": 2,
+        "node_id": "PR_new",
+        "user.login": "alice",
+        "html_url": "https://github.com/org/other/pull/2",
+    }])
+    with (
+        mock.patch("github_contributions.api.iter_author_pull_requests", return_value=iter([page])),
+        mock.patch("github_contributions.api.graphql_request", side_effect=api.RateLimitBudgetExceeded("budget")),
+        mock.patch("github_contributions.api.fetch_single_repository") as fetch_repo,
+        mock.patch("github_contributions.api.enrich_pull_requests_agent_signals", side_effect=lambda prs_df, **kwargs: prs_df),
+    ):
+        result = plugin._pull_requests_to_df({"alice"})
+    assert list(result["id"]) == [1]
+    assert plugin._stopped_early
+    fetch_repo.assert_not_called()
 
 
 
