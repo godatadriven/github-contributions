@@ -263,7 +263,6 @@ class Plugin(BasePlugin):
                 prs_df, author_logins, self.headers,
                 deadline=self._deadline, max_wait_seconds=self._max_wait_seconds,
                 blocked_organizations=blocked_organizations,
-                search_authors=sorted(authors),
             )
             verified_prs = prs_df[prs_df["pr_metadata_verified"].isin(["true", "retry"])]
             updates = verified_prs.groupby("user_login")["updated_at"].max()
@@ -339,8 +338,6 @@ class Plugin(BasePlugin):
                         page_df, author_logins, self.headers,
                         deadline=self._deadline, max_wait_seconds=self._max_wait_seconds,
                         blocked_organizations=blocked_organizations,
-                        search_authors=batch_authors,
-                        search_match_is_guaranteed=True,
                     )
                     if page_df.empty:
                         continue
