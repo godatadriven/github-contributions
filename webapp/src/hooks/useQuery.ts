@@ -1,14 +1,23 @@
+import { useMemo, useState } from 'react';
 import { useDuckDbQuery } from 'duckdb-wasm-kit';
 
 function useQuery<T>(query: string) {
     const { arrow, loading, error } = useDuckDbQuery(query);
+    const [lastArrow, setLastArrow] = useState(arrow);
 
-    if (!loading && arrow) {
-        const data: T[] = arrow.toArray().map((record: { toJSON: () => T; }) => record.toJSON());
-        return { data, loading, error };
+    if (!loading && arrow && arrow !== lastArrow) {
+        setLastArrow(arrow);
     }
 
-    return { data: undefined, loading, error };
+    const activeArrow = !loading && arrow ? arrow : lastArrow;
+    const data = useMemo<T[] | undefined>(() => {
+        if (activeArrow) {
+            return activeArrow.toArray().map((record: { toJSON: () => T; }) => record.toJSON());
+        }
+        return undefined;
+    }, [activeArrow]);
+
+    return { data, loading, error };
 }
 
 export default useQuery;

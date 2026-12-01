@@ -1,5 +1,5 @@
 import { ApexChartEventOpts, ApexOptions } from 'apexcharts';
-import { Counter, OrderedCounter } from '../../types/global.ts';
+import { Counter, OrderedCounter, PullRequestCounter, StackedOrderedCounter } from '../../types/global.ts';
 import { QueryFilter, useQueryFilter } from '../../hooks/useQueryFilter.ts';
 import { Typography, useTheme } from '@mui/material';
 import { runQuery, useDuckDb } from 'duckdb-wasm-kit';
@@ -42,6 +42,9 @@ function getCategoryLabels(config?: ApexChartEventOpts): string[] | undefined {
     return categoryLabels;
 }
 
+const STAR_OPTIONS = [0, 2, 10, 20, 50, 100, 250, 500, 1000, 2000, 5000, 10000];
+const DEFAULT_STAR_INDEX = 1;
+
 function Home() {
     const { db } = useDuckDb();
     const theme = useTheme();
@@ -50,17 +53,47 @@ function Home() {
     const [organizationFilter, setOrganizationFilter] = useState<QueryFilter>();
     const [repositoryFilter, setRepositoryFilter] = useState<QueryFilter>();
     const [ownerFilter, setOwnerFilter] = useState<QueryFilter>();
+    const [starsSliderIndex, setStarsSliderIndex] = useState<number>(DEFAULT_STAR_INDEX);
     const [starsFilter, setStarsFilter] = useState<QueryFilter>({
         column: 'rep.stargazers_count',
         operator: '>=',
-        target: '2'
+        target: STAR_OPTIONS[DEFAULT_STAR_INDEX].toString()
     });
     const [organization, setOrganization] = useState(defaultSelection);
     const [author, setAuthor] = useState(defaultSelection);
     const [repositoryOwner, setRepositoryOwner] = useState(defaultSelection);
     const [repository, setRepository] = useState(defaultSelection);
-    const filters = [authorFilter, organizationFilter, repositoryFilter, ownerFilter, starsFilter];
-    const weekStartsQuery = `
+    const [year, setYear] = useState(defaultSelection);
+    const selectedYear = year !== defaultSelection ? year : undefined;
+    const yearFilter = useMemo<QueryFilter | undefined>(
+        () => selectedYear
+            ? {
+                column: 'EXTRACT(YEAR FROM CAST(pr.created_at AS DATE))',
+                operator: '=',
+                target: selectedYear,
+            }
+            : undefined,
+        [selectedYear]
+    );
+    const filters = [authorFilter, organizationFilter, repositoryFilter, ownerFilter, yearFilter, starsFilter];
+    const weekStartsQuery = selectedYear
+        ? `
+        SELECT DATE_TRUNC('week', start_date) AS week_start
+        FROM (
+            WITH recursive weeks AS (
+                SELECT DATE '${selectedYear}-01-01' AS start_date,
+                    LEAST(CURRENT_DATE, DATE '${selectedYear}-12-31') AS end_date
+                UNION ALL
+                SELECT start_date + INTERVAL '1 week',
+                    end_date
+                FROM weeks
+                WHERE start_date < end_date
+            )
+            SELECT start_date
+            FROM weeks
+        )
+    `
+        : `
         SELECT DATE_TRUNC('week', start_date) AS week_start
         FROM (
             WITH recursive weeks AS (
@@ -76,12 +109,19 @@ function Home() {
             FROM weeks
         )
     `;
+    const weeklyDateFilters = selectedYear
+        ? filters
+        : [...filters, { column: 'CAST(pr.created_at AS DATE)', operator: '>=', target: 'date_add(CURRENT_DATE(), INTERVAL \'-1 year\')' }];
+    const monthlyDateFilters = selectedYear
+        ? filters
+        : [...filters, { column: 'CAST(pr.created_at AS DATE)', operator: '>=', target: 'DATE_TRUNC(\'month\', CURRENT_DATE() - INTERVAL \'1 year\') + INTERVAL \'1 month\'' }];
     const PullRequestCountByWeekQuery = `
         SELECT DATE_TRUNC('week', CAST(pr.created_at AS DATE)) AS orderedField,
-               COUNT(DISTINCT title) AS amount
+               COUNT(DISTINCT CASE WHEN NOT COALESCE(pr.is_agent_assisted, FALSE) THEN pr.title END) AS artisanal,
+               COUNT(DISTINCT CASE WHEN COALESCE(pr.is_agent_assisted, FALSE) THEN pr.title END) AS aiAssisted
         FROM main_marts.fct_pull_requests pr
         LEFT JOIN main_marts.fct_repositories rep ON full_repository_name = rep.full_name
-        ${useQueryFilter([...filters, { column: 'CAST(pr.created_at AS DATE)', operator: '>=', target: 'date_add(CURRENT_DATE(), INTERVAL \'-1 year\')' }])}
+        ${useQueryFilter(weeklyDateFilters)}
         GROUP BY DATE_TRUNC('week', CAST(pr.created_at AS DATE))
         ORDER BY orderedField
     `;
@@ -89,23 +129,27 @@ function Home() {
     const authorQuery = `SELECT distinct pr.author FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter([organizationFilter, starsFilter])} ORDER BY lower(pr.author);`;
     const ownerQuery = `SELECT distinct pr.owner FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter([authorFilter, starsFilter])} ORDER BY lower(pr.owner);`;
     const repositoryQuery = `SELECT distinct pr.repository FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter([authorFilter, ownerFilter, starsFilter])} ORDER BY lower(pr.repository)`;
-    const pullRequestCountQuery = `SELECT count(*) as amount FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter(filters)};`;
+    const yearQuery = `SELECT DISTINCT CAST(EXTRACT(YEAR FROM CAST(pr.created_at AS DATE)) AS VARCHAR) AS year FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter([starsFilter])} ORDER BY year DESC;`;
+    const pullRequestCountQuery = `SELECT count(*) as amount, count(*) FILTER (WHERE COALESCE(pr.is_agent_assisted, FALSE)) as aiAssisted FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter(filters)};`;
     const repoCountQuery = `SELECT count(distinct repository) as amount FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter(filters)};`;
     const contributorCountQuery = `SELECT count(distinct author) as amount FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter(filters)};`;
     const weeklyPullRequestCountQuery = `
         WITH week_starts AS (${weekStartsQuery}),
             weekly_prs AS (${PullRequestCountByWeekQuery})
-        SELECT week_starts.week_start as orderedField, COALESCE(weekly_prs.amount, 0) AS amount
+        SELECT week_starts.week_start as orderedField,
+               COALESCE(weekly_prs.artisanal, 0) AS artisanal,
+               COALESCE(weekly_prs.aiAssisted, 0) AS aiAssisted
         FROM week_starts
                  LEFT JOIN weekly_prs ON week_starts.week_start = weekly_prs.orderedField
         ORDER BY orderedField;
     `;
     const monthlyPullRequestCountQuery = `
         SELECT DATE_TRUNC('month', CAST(pr.created_at AS DATE)) AS orderedField,
-               COUNT(DISTINCT pr.title) AS amount
+               COUNT(DISTINCT CASE WHEN NOT COALESCE(pr.is_agent_assisted, FALSE) THEN pr.title END) AS artisanal,
+               COUNT(DISTINCT CASE WHEN COALESCE(pr.is_agent_assisted, FALSE) THEN pr.title END) AS aiAssisted
         FROM main_marts.fct_pull_requests pr
         LEFT JOIN main_marts.fct_repositories rep ON full_repository_name = rep.full_name
-         ${useQueryFilter([...filters, { column: 'CAST(pr.created_at AS DATE)', operator: '>=', target: 'DATE_TRUNC(\'month\', CURRENT_DATE() - INTERVAL \'1 year\') + INTERVAL \'1 month\'' }])}
+         ${useQueryFilter(monthlyDateFilters)}
         GROUP BY DATE_TRUNC('month', CAST(pr.created_at AS DATE))
         ORDER BY orderedField;
     `;
@@ -115,11 +159,12 @@ function Home() {
     const { data: organizations } = useQuery<{ organization: string }>(organizationQuery);
     const { data: repositories } = useQuery<{ repository: string }>(repositoryQuery);
     const { data: owners } = useQuery<{ owner: string }>(ownerQuery);
-    const { data: pullRequestCount, loading: loadingPullRequests } = useQuery<Counter>(pullRequestCountQuery);
+    const { data: years } = useQuery<{ year: string }>(yearQuery);
+    const { data: pullRequestCount, loading: loadingPullRequests } = useQuery<PullRequestCounter>(pullRequestCountQuery);
     const { data: repositoryCount, loading: loadingRepositories } = useQuery<Counter>(repoCountQuery);
     const { data: contributorCount, loading: loadingContributors } = useQuery<Counter>(contributorCountQuery);
-    const { data: weeklyPullRequestCounts, loading: loadingWeeklyData } = useQuery<OrderedCounter<Date>>(weeklyPullRequestCountQuery);
-    const { data: monthlyPullRequestCounts, loading: loadingMonthlyData } = useQuery<OrderedCounter<Date>>(monthlyPullRequestCountQuery);
+    const { data: weeklyPullRequestCounts, loading: loadingWeeklyData } = useQuery<StackedOrderedCounter<Date>>(weeklyPullRequestCountQuery);
+    const { data: monthlyPullRequestCounts, loading: loadingMonthlyData } = useQuery<StackedOrderedCounter<Date>>(monthlyPullRequestCountQuery);
     const { data: pullRequestsPerRepository, loading: loadingPerRepoData } = useQuery<OrderedCounter<string>>(pullRequestsPerRepoQuery);
     const allDataLoaded = Boolean(
         pullRequestCount &&
@@ -131,61 +176,85 @@ function Home() {
         authors &&
         organizations &&
         repositories &&
-        owners
+        owners &&
+        years
     );
 
     const preparedAuthors = useMemo<string[]>(() => {
-        if (authors) {
-            const prepData = authors.map(item => item.author);
-            prepData.unshift(defaultSelection);
-            return prepData;
+        const prepData = authors ? authors.map(item => item.author) : [];
+        if (author !== defaultSelection && !prepData.includes(author)) {
+            prepData.unshift(author);
         }
-        return [defaultSelection];
-    }, [authors]);
+        prepData.unshift(defaultSelection);
+        return prepData;
+    }, [authors, author]);
 
     const preparedOrganizations = useMemo<string[]>(() => {
-        if (organizations) {
-            const prepData = organizations.map(item => item.organization);
-            prepData.unshift(defaultSelection);
-            return prepData;
+        const prepData = organizations ? organizations.map(item => item.organization) : [];
+        if (organization !== defaultSelection && !prepData.includes(organization)) {
+            prepData.unshift(organization);
         }
-        return [defaultSelection];
-    }, [organizations]);
+        prepData.unshift(defaultSelection);
+        return prepData;
+    }, [organizations, organization]);
 
     const preparedRepositories = useMemo<string[]>(() => {
-        if (repositories) {
-            const prepData = repositories.map(item => item.repository);
-            prepData.unshift(defaultSelection);
-            return prepData;
+        const prepData = repositories ? repositories.map(item => item.repository) : [];
+        if (repository !== defaultSelection && !prepData.includes(repository)) {
+            prepData.unshift(repository);
         }
-        return [defaultSelection];
-    }, [repositories]);
+        prepData.unshift(defaultSelection);
+        return prepData;
+    }, [repositories, repository]);
 
     const preparedOwners = useMemo<string[]>(() => {
-        if (owners) {
-            const prepData = owners.map(item => item.owner);
-            prepData.unshift(defaultSelection);
-            return prepData;
+        const prepData = owners ? owners.map(item => item.owner) : [];
+        if (repositoryOwner !== defaultSelection && !prepData.includes(repositoryOwner)) {
+            prepData.unshift(repositoryOwner);
         }
-        return [defaultSelection];
-    }, [owners]);
+        prepData.unshift(defaultSelection);
+        return prepData;
+    }, [owners, repositoryOwner]);
+
+    const preparedYears = useMemo<string[]>(() => {
+        const prepData = years ? years.map(item => item.year) : [];
+        if (year !== defaultSelection && !prepData.includes(year)) {
+            prepData.unshift(year);
+        }
+        prepData.unshift(defaultSelection);
+        return prepData;
+    }, [years, year]);
 
     const calculateValue = useCallback((value: number) => {
-        const options = [0, 10, 20, 50, 100, 250, 500, 1000, 2000, 5000, 10000];
-        return options[value];
+        return STAR_OPTIONS[value];
     }, []);
 
     const valueLabelFormat = (value: number) => {
         return `${value} ⭐+`;
     };
 
-    const debounceFn = debounce(setStarsFilter, 500);
+    const debouncedSetStarsFilter = useMemo(
+        () => debounce((target: string) => {
+            setStarsFilter({
+                column: 'rep.stargazers_count',
+                operator: '>=',
+                target,
+            });
+        }, 500),
+        []
+    );
+
+    useEffect(() => {
+        return () => {
+            debouncedSetStarsFilter.cancel();
+        };
+    }, [debouncedSetStarsFilter]);
+
     const onChangeStars = useCallback((_event: Event, newValue: number | number[]) => {
-        debounceFn({
-            ...starsFilter,
-            target: calculateValue(newValue as number).toString()
-        });
-    }, [starsFilter, debounceFn, calculateValue]);
+        const nextIndex = newValue as number;
+        setStarsSliderIndex(nextIndex);
+        debouncedSetStarsFilter(calculateValue(nextIndex).toString());
+    }, [debouncedSetStarsFilter, calculateValue]);
 
 
     const chartOptions: ApexOptions = {
@@ -235,6 +304,38 @@ function Home() {
                     colors: [theme.palette.text.primary]
                 }
             }
+        },
+    };
+
+    const stackedBarChartOptions: ApexOptions = {
+        ...chartOptions,
+        chart: {
+            ...chartOptions.chart,
+            stacked: true,
+        },
+        colors: [theme.palette.primary.main, theme.palette.secondary.main],
+        plotOptions: {
+            bar: {
+                borderRadius: 4,
+                dataLabels: {
+                    total: {
+                        enabled: true,
+                        style: {
+                            fontSize: '10px',
+                            color: theme.palette.text.primary,
+                        },
+                    },
+                },
+            },
+        },
+        dataLabels: {
+            enabled: false,
+        },
+        legend: {
+            show: true,
+            labels: {
+                colors: theme.palette.text.primary,
+            },
         },
     };
 
@@ -326,7 +427,7 @@ function Home() {
         <Grid container spacing={2}>
             {allDataLoaded && (
                 <>
-                    <Grid item xs={12} sm={12} md={2}>
+                    <Grid item xs={12} sm={6} md={2}>
                         <SelectBox
                             label="Organization"
                             value={organization}
@@ -334,7 +435,7 @@ function Home() {
                             onChangeValue={setOrganization}
                         />
                     </Grid>
-                    <Grid item xs={12} sm={12} md={2}>
+                    <Grid item xs={12} sm={6} md={2}>
                         <SelectBox
                             label="Author"
                             value={author}
@@ -342,7 +443,7 @@ function Home() {
                             onChangeValue={setAuthor}
                         />
                     </Grid>
-                    <Grid item xs={12} sm={12} md={2}>
+                    <Grid item xs={12} sm={6} md={2}>
                         <SelectBox
                             label="Repository owner"
                             value={repositoryOwner}
@@ -350,7 +451,7 @@ function Home() {
                             onChangeValue={setRepositoryOwner}
                         />
                     </Grid>
-                    <Grid item xs={12} sm={12} md={2}>
+                    <Grid item xs={12} sm={6} md={2}>
                         <SelectBox
                             label="Repository"
                             value={repository}
@@ -358,12 +459,20 @@ function Home() {
                             onChangeValue={setRepository}
                         />
                     </Grid>
-                    <Grid item xs={12} sm={12} md={4}>
+                    <Grid item xs={12} sm={6} md={2}>
+                        <SelectBox
+                            label="Year"
+                            value={year}
+                            items={preparedYears}
+                            onChangeValue={setYear}
+                        />
+                    </Grid>
+                    <Grid item xs={12} sm={6} md={2}>
                         <Slider
                             label="Minimum Stars"
                             sliderProps={{
-                                max: 10,
-                                defaultValue: 2,
+                                max: STAR_OPTIONS.length - 1,
+                                value: starsSliderIndex,
                                 step: 1,
                                 min: 0,
                                 size: 'small',
@@ -377,6 +486,9 @@ function Home() {
                     <Grid item xs={12} sm={6} md={4}>
                         <PlaceholderCard title="Total PRs" loading={loadingPullRequests}>
                             <Typography variant="h4">{pullRequestCount?.[0].amount}</Typography>
+                            <Typography variant="caption" color="text.secondary">
+                                AI Assisted: {pullRequestCount?.[0].aiAssisted ?? 0}
+                            </Typography>
                         </PlaceholderCard>
                     </Grid>
                     <Grid item xs={12} sm={6} md={4}>
@@ -390,19 +502,24 @@ function Home() {
                         </PlaceholderCard>
                     </Grid>
                     <Grid item xs={12} sm={6} md={6}>
-                        <PlaceholderCard title="Pull requests per week (past year)" loading={loadingWeeklyData}>
+                        <PlaceholderCard title={`Pull requests per week (${selectedYear ?? 'past year'})`} loading={loadingWeeklyData}>
                             <ReactApexChart
                                 options={{
-                                    ...chartOptions,
+                                    ...stackedBarChartOptions,
                                     xaxis: {
-                                        ...chartOptions.xaxis,
+                                        ...stackedBarChartOptions.xaxis,
                                         categories: weeklyPullRequestCounts?.map(item => format(item.orderedField, 'dd-MM-yyyy (\'week\' II)')),
                                     }
                                 }}
                                 series={[
                                     {
-                                        name: 'Pull requests',
-                                        data: weeklyPullRequestCounts?.map(item => item.amount) ?? [],
+                                        name: 'Artisanal',
+                                        data: weeklyPullRequestCounts?.map(item => item.artisanal) ?? [],
+                                        type: 'bar'
+                                    },
+                                    {
+                                        name: 'AI Assisted',
+                                        data: weeklyPullRequestCounts?.map(item => item.aiAssisted) ?? [],
                                         type: 'bar'
                                     }
                                 ]}
@@ -411,20 +528,27 @@ function Home() {
                         </PlaceholderCard>
                     </Grid>
                     <Grid item xs={12} sm={6} md={6}>
-                        <PlaceholderCard title="Pull requests per month (past year)" loading={loadingMonthlyData}>
+                        <PlaceholderCard title={`Pull requests per month (${selectedYear ?? 'past year'})`} loading={loadingMonthlyData}>
                             <ReactApexChart
                                 options={{
-                                    ...chartOptions,
+                                    ...stackedBarChartOptions,
                                     xaxis: {
-                                        ...chartOptions.xaxis,
+                                        ...stackedBarChartOptions.xaxis,
                                         categories: monthlyPullRequestCounts?.map(item => format(item.orderedField, 'MMMM yyyy')),
                                     }
                                 }}
-                                series={[{
-                                    name: 'Pull requests',
-                                    data: monthlyPullRequestCounts?.map(item => item.amount) ?? [],
-                                    type: 'bar'
-                                }]}
+                                series={[
+                                    {
+                                        name: 'Artisanal',
+                                        data: monthlyPullRequestCounts?.map(item => item.artisanal) ?? [],
+                                        type: 'bar'
+                                    },
+                                    {
+                                        name: 'AI Assisted',
+                                        data: monthlyPullRequestCounts?.map(item => item.aiAssisted) ?? [],
+                                        type: 'bar'
+                                    }
+                                ]}
                                 type="bar"
                             />
                         </PlaceholderCard>
