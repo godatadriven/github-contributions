@@ -262,7 +262,8 @@ class Plugin(BasePlugin):
                 prs_df, author_logins, self.headers,
                 deadline=self._deadline, max_wait_seconds=self._max_wait_seconds,
             )
-            updates = prs_df.groupby("user_login")["updated_at"].max()
+            verified_prs = prs_df[prs_df["pr_metadata_verified"].isin(["true", "retry"])]
+            updates = verified_prs.groupby("user_login")["updated_at"].max()
             self._duckdb_known_author_updates = {
                 login.lower(): updated_at for login, updated_at in updates.items()
             }
@@ -337,7 +338,26 @@ class Plugin(BasePlugin):
                     )
                     if page_df.empty:
                         continue
-                    page_repos = extract_repositories_from_pull_requests(page_df)
+                    deferred_ids = page_df.loc[
+                        page_df["pr_metadata_verified"] == "", "id"
+                    ]
+                    previous = prs_df.loc[
+                        prs_df["id"].isin(deferred_ids)
+                        & prs_df["pr_metadata_verified"].isin(["true", "retry"])
+                    ].copy()
+                    if not previous.empty:
+                        self.logger.warning(
+                            "Retaining the last verified version of %d deferred PR(s).",
+                            len(previous),
+                        )
+                        page_df = page_df.loc[~page_df["id"].isin(previous["id"])]
+                        # Keep the verified snapshot visible while retrying the update.
+                        previous["pr_metadata_verified"] = "retry"
+                        page_df = pd.concat([page_df, previous], ignore_index=True)
+                    verified_page = page_df[
+                        page_df["pr_metadata_verified"].isin(["true", "retry"])
+                    ]
+                    page_repos = extract_repositories_from_pull_requests(verified_page)
                     missing_repos = sorted(
                         repo
                         for repo in page_repos
@@ -391,7 +411,8 @@ class Plugin(BasePlugin):
         )
 
         self._repositories_df = repos_df
-        self.repositories = extract_repositories_from_pull_requests(prs_df)
+        verified_prs = prs_df[prs_df["pr_metadata_verified"].isin(["true", "retry"])]
+        self.repositories = extract_repositories_from_pull_requests(verified_prs)
         return prs_df
 
     def _repositories_to_df(self):

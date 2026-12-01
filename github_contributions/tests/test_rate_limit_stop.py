@@ -28,6 +28,10 @@ def _make_response(
     return response
 
 
+def _mock_verified(df, *args, **kwargs):
+    return df.assign(pr_metadata_verified="true")
+
+
 def test_wait_for_rate_limit_raises_when_wait_exceeds_deadline():
     reset_ts = int(time.time()) + 3600
     response = _make_response(
@@ -168,7 +172,7 @@ def test_plugin_keeps_prs_and_repos_consistent_on_early_stop():
     with (
         mock.patch("github_contributions.api.iter_author_pull_requests", side_effect=fake_iter_prs),
         mock.patch("github_contributions.api.fetch_single_repository", side_effect=fake_fetch_repo),
-        mock.patch("github_contributions.api.verify_pull_request_metadata", side_effect=lambda df, *args, **kwargs: df),
+        mock.patch("github_contributions.api.verify_pull_request_metadata", side_effect=_mock_verified),
     ):
         prs_df = plugin._pull_requests_to_df({"alice", "bob", "charlie"})
         repos_df = plugin._repositories_to_df()
@@ -264,7 +268,7 @@ def test_plugin_saves_completed_pages_of_in_progress_author_on_early_stop():
     with (
         mock.patch("github_contributions.api.iter_author_pull_requests", side_effect=fake_iter_prs),
         mock.patch("github_contributions.api.fetch_single_repository", side_effect=fake_fetch_repo),
-        mock.patch("github_contributions.api.verify_pull_request_metadata", side_effect=lambda df, *args, **kwargs: df),
+        mock.patch("github_contributions.api.verify_pull_request_metadata", side_effect=_mock_verified),
     ):
         prs_df = plugin._pull_requests_to_df({"alice"})
         repos_df = plugin._repositories_to_df()
@@ -839,7 +843,7 @@ def test_plugin_batches_nearby_watermark_authors_and_skips_known_prs():
     with (
         mock.patch("github_contributions.api.requests.get", side_effect=fake_get),
         mock.patch("github_contributions.api.fetch_single_repository", side_effect=fake_fetch_repo) as mock_repo,
-        mock.patch("github_contributions.api.verify_pull_request_metadata", side_effect=lambda df, *args, **kwargs: df),
+        mock.patch("github_contributions.api.verify_pull_request_metadata", side_effect=_mock_verified),
     ):
         prs_df = plugin._pull_requests_to_df({"alice", "bob"})
 
@@ -948,7 +952,7 @@ def test_plugin_keeps_tracked_author_returned_by_another_author_search():
 
     with (
         mock.patch("github_contributions.api.iter_author_pull_requests", side_effect=fake_iter),
-        mock.patch("github_contributions.api.verify_pull_request_metadata", side_effect=lambda df, *args, **kwargs: df),
+        mock.patch("github_contributions.api.verify_pull_request_metadata", side_effect=_mock_verified),
         mock.patch(
             "github_contributions.api.fetch_single_repository",
             return_value=pd.DataFrame([{"id": 1, "full_name": "org/repo"}]),
@@ -1112,7 +1116,7 @@ def test_verify_metadata_uses_rest_for_only_ip_restricted_nodes(caplog):
     assert "trying authenticated REST" in caplog.text
 
 
-def test_ip_restriction_rest_denial_is_not_bypassed():
+def test_ip_restriction_rest_denial_is_deferred_without_bypass(caplog):
     df = pd.DataFrame([{
         "node_id": "PR_blocked",
         "user_login": "alice",
@@ -1127,12 +1131,206 @@ def test_ip_restriction_rest_denial_is_not_bypassed():
             status_code=403, json_data={"message": "IP allow list"}
         )) as get,
     ):
-        with pytest.raises(requests.HTTPError):
-            api.verify_pull_request_metadata(df, {"alice"}, headers)
+        result = api.verify_pull_request_metadata(df, {"alice"}, headers)
     get.assert_called_once_with(
         "https://api.github.com/repos/org/repo/pulls/2", headers=headers
     )
-    assert "pr_metadata_verified" not in df.columns
+    assert result.iloc[0]["pr_metadata_verified"] == ""
+    assert "deferring it for retry" in caplog.text
+
+
+def test_ip_restricted_metadata_keeps_other_results_and_retries():
+    df = pd.DataFrame([
+        {
+            "node_id": "PR_good",
+            "user_login": "alice",
+            "agent_signals": "",
+            "pr_author_login": "",
+            "created_at": "",
+            "pull_request_url": "https://api.github.com/repos/org/repo/pulls/1",
+        },
+        {
+            "node_id": "PR_blocked",
+            "user_login": "issue-reporter",
+            "agent_signals": "",
+            "pr_author_login": "",
+            "created_at": "",
+            "pull_request_url": "https://api.github.com/repos/org/repo/pulls/2",
+        },
+    ])
+    payload = _ip_restricted_payload([
+        {"id": "PR_good", "createdAt": "2024-01-01T00:00:00Z", "author": {"login": "alice"}},
+        None,
+    ], 1)
+    with (
+        mock.patch("github_contributions.api.graphql_request", return_value=payload),
+        mock.patch("github_contributions.api.requests.get", return_value=_make_response(
+            status_code=403, json_data={"message": "IP allow list"}
+        )),
+    ):
+        deferred = api.verify_pull_request_metadata(df, {"alice"}, {})
+    assert list(deferred["pr_metadata_verified"]) == ["true", ""]
+    assert list(deferred["user_login"]) == ["alice", "issue-reporter"]
+
+    retry_payload = {"data": {"nodes": [{
+        "id": "PR_blocked",
+        "createdAt": "2024-02-02T00:00:00Z",
+        "author": {"login": "alice", "id": "U_alice", "databaseId": 123},
+    }]}}
+    with mock.patch("github_contributions.api.graphql_request", return_value=retry_payload) as query:
+        retried = api.verify_pull_request_metadata(deferred, {"alice"}, {})
+    assert query.call_args.kwargs["variables"]["ids"] == ["PR_blocked"]
+    assert list(retried["user_login"]) == ["alice", "alice"]
+    assert list(retried["pr_metadata_verified"]) == ["true", "true"]
+
+
+def test_plugin_keeps_deferred_pr_without_fetching_restricted_repository():
+    Plugin = _import_plugin_class()
+    plugin = Plugin()
+    plugin.initialize({})
+    page = pd.DataFrame([
+        {
+            "id": 1, "node_id": "PR_good", "user.login": "alice",
+            "html_url": "https://github.com/org/good/pull/1",
+            "pull_request.url": "https://api.github.com/repos/org/good/pulls/1",
+            "updated_at": "2026-01-01T00:00:00Z",
+        },
+        {
+            "id": 2, "node_id": "PR_blocked", "user.login": "outsider",
+            "html_url": "https://github.com/org/restricted/pull/2",
+            "pull_request.url": "https://api.github.com/repos/org/restricted/pulls/2",
+            "updated_at": "2026-01-02T00:00:00Z",
+        },
+    ])
+    payload = _ip_restricted_payload([
+        {"id": "PR_good", "createdAt": "2024-01-01T00:00:00Z", "author": {"login": "alice"}},
+        None,
+    ], 1)
+    with (
+        mock.patch("github_contributions.api.iter_author_pull_requests", return_value=iter([page])),
+        mock.patch("github_contributions.api.graphql_request", return_value=payload),
+        mock.patch("github_contributions.api.requests.get", return_value=_make_response(
+            status_code=403, json_data={"message": "IP allow list"}
+        )),
+        mock.patch("github_contributions.api.fetch_single_repository", return_value=pd.DataFrame(
+            [{"id": 1, "full_name": "org/good"}]
+        )) as fetch,
+        mock.patch("github_contributions.api.enrich_pull_requests_agent_signals", side_effect=lambda prs_df, **kwargs: prs_df),
+    ):
+        prs = plugin._pull_requests_to_df({"alice"})
+        repos = plugin._repositories_to_df()
+    assert list(prs["pr_metadata_verified"]) == ["true", ""]
+    assert list(prs["id"]) == [1, 2]
+    assert list(repos["full_name"]) == ["org/good"]
+    assert fetch.call_args.kwargs["repository"] == "org/good"
+    fetch.assert_called_once()
+
+
+def test_plugin_keeps_page_when_all_prs_are_deferred():
+    Plugin = _import_plugin_class()
+    plugin = Plugin()
+    plugin.initialize({})
+    page = pd.DataFrame([{
+        "id": 2, "node_id": "PR_blocked", "user.login": "alice",
+        "html_url": "https://github.com/org/restricted/pull/2",
+        "pull_request.url": "https://api.github.com/repos/org/restricted/pulls/2",
+        "updated_at": "2026-01-02T00:00:00Z",
+    }])
+    with (
+        mock.patch("github_contributions.api.iter_author_pull_requests", return_value=iter([page])),
+        mock.patch("github_contributions.api.graphql_request", return_value=_ip_restricted_payload([None], 0)),
+        mock.patch("github_contributions.api.requests.get", return_value=_make_response(
+            status_code=403, json_data={"message": "IP allow list"}
+        )),
+        mock.patch("github_contributions.api.fetch_single_repository") as fetch,
+        mock.patch("github_contributions.api.enrich_pull_requests_agent_signals", side_effect=lambda prs_df, **kwargs: prs_df),
+    ):
+        prs = plugin._pull_requests_to_df({"alice"})
+        repos = plugin._repositories_to_df()
+    assert list(prs["id"]) == [2]
+    assert list(prs["pr_metadata_verified"]) == [""]
+    assert repos.empty
+    fetch.assert_not_called()
+
+
+def test_plugin_watermarks_ignore_deferred_prs():
+    Plugin = _import_plugin_class()
+    plugin = Plugin()
+    plugin.initialize({})
+    plugin._duckdb_src_pull_requests_df = pd.DataFrame([
+        {
+            **{col: "" for col in DEFAULT_PR_COLUMNS},
+            "id": 1, "node_id": "PR_good", "user_login": "alice",
+            "html_url": "https://github.com/org/good/pull/1",
+            "updated_at": "2025-01-01T00:00:00Z", "pr_metadata_verified": "true",
+        },
+        {
+            **{col: "" for col in DEFAULT_PR_COLUMNS},
+            "id": 2, "node_id": "PR_blocked", "user_login": "alice",
+            "html_url": "https://github.com/org/restricted/pull/2",
+            "pull_request_url": "https://api.github.com/repos/org/restricted/pulls/2",
+            "updated_at": "2026-01-01T00:00:00Z",
+        },
+    ])
+    with (
+        mock.patch("github_contributions.api.graphql_request", return_value=_ip_restricted_payload([None], 0)),
+        mock.patch("github_contributions.api.requests.get", return_value=_make_response(
+            status_code=403, json_data={"message": "IP allow list"}
+        )),
+        mock.patch("github_contributions.api.group_authors_into_batches", return_value=[]) as batches,
+        mock.patch("github_contributions.api.enrich_pull_requests_agent_signals", side_effect=lambda prs_df, **kwargs: prs_df),
+    ):
+        result = plugin._pull_requests_to_df({"alice"})
+    assert batches.call_args.args[1] == {"alice": "2025-01-01T00:00:00Z"}
+    assert list(result["id"]) == [1, 2]
+
+
+def test_plugin_preserves_verified_snapshot_when_update_is_restricted():
+    Plugin = _import_plugin_class()
+    plugin = Plugin()
+    plugin.initialize({})
+    plugin._duckdb_src_pull_requests_df = pd.DataFrame([{
+        **{col: "" for col in DEFAULT_PR_COLUMNS},
+        "id": 2, "node_id": "PR_blocked", "user_login": "alice",
+        "html_url": "https://github.com/org/restricted/pull/2",
+        "pull_request_url": "https://api.github.com/repos/org/restricted/pulls/2",
+        "updated_at": "2025-01-01T00:00:00Z", "pr_metadata_verified": "true",
+        "title": "Previously verified",
+    }])
+    plugin._duckdb_src_repositories_df = pd.DataFrame([{
+        **{col: "" for col in DEFAULT_REPO_COLUMNS},
+        "id": 1, "full_name": "org/restricted",
+    }])
+    page = pd.DataFrame([{
+        "id": 2, "node_id": "PR_blocked", "user.login": "issue-reporter",
+        "html_url": "https://github.com/org/restricted/pull/2",
+        "pull_request.url": "https://api.github.com/repos/org/restricted/pulls/2",
+        "updated_at": "2026-01-01T00:00:00Z", "title": "Unverified update",
+    }])
+    with (
+        mock.patch("github_contributions.api.iter_author_pull_requests", return_value=iter([page])),
+        mock.patch("github_contributions.api.graphql_request", return_value=_ip_restricted_payload([None], 0)),
+        mock.patch("github_contributions.api.requests.get", return_value=_make_response(
+            status_code=403, json_data={"message": "IP allow list"}
+        )),
+        mock.patch("github_contributions.api.enrich_pull_requests_agent_signals", side_effect=lambda prs_df, **kwargs: prs_df),
+    ):
+        result = plugin._pull_requests_to_df({"alice"})
+    assert len(result) == 1
+    assert result.iloc[0]["user_login"] == "alice"
+    assert result.iloc[0]["title"] == "Previously verified"
+    assert result.iloc[0]["updated_at"] == "2025-01-01T00:00:00Z"
+    assert result.iloc[0]["pr_metadata_verified"] == "retry"
+
+    with (
+        mock.patch("github_contributions.api.graphql_request", return_value=_ip_restricted_payload([None], 0)) as query,
+        mock.patch("github_contributions.api.requests.get", return_value=_make_response(
+            status_code=403, json_data={"message": "IP allow list"}
+        )),
+    ):
+        still_deferred = api.verify_pull_request_metadata(result, {"alice"}, {})
+    assert query.call_args.kwargs["variables"]["ids"] == ["PR_blocked"]
+    assert still_deferred.iloc[0]["pr_metadata_verified"] == "retry"
 
 
 @pytest.mark.parametrize("url, response_id", [
@@ -1195,6 +1393,37 @@ def test_agent_enrichment_does_not_mark_missing_node_as_complete(caplog):
         result = api.enrich_pull_requests_agent_signals(df, {})
     assert result.iloc[0]["agent_enriched_updated_at"] == ""
     assert "will retry" in caplog.text
+
+
+def test_agent_enrichment_defers_only_ip_restricted_node():
+    df = pd.DataFrame([
+        {
+            "node_id": "PR_good", "updated_at": "2026-01-01T00:00:00Z",
+            "pr_metadata_verified": "true",
+        },
+        {
+            "node_id": "PR_blocked", "updated_at": "2026-01-01T00:00:00Z",
+            "pull_request_url": "https://api.github.com/repos/org/repo/pulls/2",
+            "pr_metadata_verified": "true",
+        },
+        {
+            "node_id": "PR_unverified", "updated_at": "2026-01-01T00:00:00Z",
+            "pr_metadata_verified": "",
+        },
+    ])
+    payload = _ip_restricted_payload([
+        {"id": "PR_good", "author": {"login": "alice"}, "headRefName": "main"},
+        None,
+    ], 1)
+    with (
+        mock.patch("github_contributions.api.graphql_request", return_value=payload) as query,
+        mock.patch("github_contributions.api.requests.get", return_value=_make_response(
+            status_code=403, json_data={"message": "IP allow list"}
+        )),
+    ):
+        result = api.enrich_pull_requests_agent_signals(df, {})
+    assert query.call_args.kwargs["variables"]["ids"] == ["PR_good", "PR_blocked"]
+    assert list(result["agent_enriched_updated_at"]) == ["2026-01-01T00:00:00Z", "", ""]
 
 
 
