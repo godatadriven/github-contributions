@@ -111,29 +111,29 @@ function Home() {
         ORDER BY orderedField;
     `
         : `
-        WITH monthly_prs AS (
-            SELECT DATE_TRUNC('month', CAST(pr.created_at AS DATE)) AS orderedField,
+        WITH quarterly_prs AS (
+            SELECT DATE_TRUNC('quarter', CAST(pr.created_at AS DATE)) AS orderedField,
                    COUNT(DISTINCT CASE WHEN NOT COALESCE(pr.is_agent_assisted, FALSE) THEN pr.title END) AS artisanal,
                    COUNT(DISTINCT CASE WHEN COALESCE(pr.is_agent_assisted, FALSE) THEN pr.title END) AS aiAssisted
             FROM main_marts.fct_pull_requests pr
             LEFT JOIN main_marts.fct_repositories rep ON full_repository_name = rep.full_name
             ${filterClause}
-            GROUP BY DATE_TRUNC('month', CAST(pr.created_at AS DATE))
+            GROUP BY DATE_TRUNC('quarter', CAST(pr.created_at AS DATE))
         ),
         bounds AS (
-            SELECT MIN(orderedField) AS min_month, MAX(orderedField) AS max_month
-            FROM monthly_prs
+            SELECT MIN(orderedField) AS min_quarter, MAX(orderedField) AS max_quarter
+            FROM quarterly_prs
         ),
-        month_starts AS (
-            SELECT unnest(generate_series(min_month, max_month, INTERVAL '1 month')) AS month_start
+        quarter_starts AS (
+            SELECT unnest(generate_series(min_quarter, max_quarter, INTERVAL '3 months')) AS quarter_start
             FROM bounds
-            WHERE min_month IS NOT NULL AND max_month IS NOT NULL
+            WHERE min_quarter IS NOT NULL AND max_quarter IS NOT NULL
         )
-        SELECT month_starts.month_start AS orderedField,
-               COALESCE(monthly_prs.artisanal, 0) AS artisanal,
-               COALESCE(monthly_prs.aiAssisted, 0) AS aiAssisted
-        FROM month_starts
-        LEFT JOIN monthly_prs ON month_starts.month_start = monthly_prs.orderedField
+        SELECT quarter_starts.quarter_start AS orderedField,
+               COALESCE(quarterly_prs.artisanal, 0) AS artisanal,
+               COALESCE(quarterly_prs.aiAssisted, 0) AS aiAssisted
+        FROM quarter_starts
+        LEFT JOIN quarterly_prs ON quarter_starts.quarter_start = quarterly_prs.orderedField
         ORDER BY orderedField;
     `;
     const secondaryChartQuery = selectedYear
@@ -531,30 +531,17 @@ function Home() {
                     </Grid>
                     <Grid size={{ xs: 12, sm: 6, md: 6 }}>
                         <PlaceholderCard
-                            title={selectedYear ? `Pull requests per week (${selectedYear})` : 'Pull requests per month (all time)'}
+                            title={selectedYear ? `Pull requests per week (${selectedYear})` : 'Pull requests per quarter (all time)'}
                             loading={loadingPrimaryChart}
                         >
                             <ReactApexChart
                                 options={{
                                     ...stackedBarChartOptions,
-                                    plotOptions: {
-                                        ...stackedBarChartOptions.plotOptions,
-                                        bar: {
-                                            ...stackedBarChartOptions.plotOptions?.bar,
-                                            dataLabels: {
-                                                ...stackedBarChartOptions.plotOptions?.bar?.dataLabels,
-                                                total: {
-                                                    ...stackedBarChartOptions.plotOptions?.bar?.dataLabels?.total,
-                                                    enabled: Boolean(selectedYear),
-                                                },
-                                            },
-                                        },
-                                    },
                                     xaxis: {
                                         ...stackedBarChartOptions.xaxis,
                                         categories: primaryChartCounts?.map(item => format(
                                             item.orderedField,
-                                            selectedYear ? 'dd-MM-yyyy (\'week\' II)' : 'MMMM yyyy'
+                                            selectedYear ? 'dd-MM-yyyy (\'week\' II)' : 'QQQ yyyy'
                                         )),
                                     }
                                 }}
