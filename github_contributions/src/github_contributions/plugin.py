@@ -92,9 +92,29 @@ class Plugin(BasePlugin):
         github_token = plugin_config.get("GITHUB_TOKEN", os.getenv("GITHUB_TOKEN"))
         use_cache = plugin_config.get("cache", False)
 
+        raw_timeout = plugin_config.get(
+            "fetch_timeout_seconds", os.getenv("GITHUB_FETCH_TIMEOUT_SECONDS")
+        )
+        self._deadline = (
+            time.monotonic() + float(raw_timeout)
+            if raw_timeout not in (None, "") and float(raw_timeout) > 0
+            else None
+        )
+        raw_max_wait = plugin_config.get(
+            "max_rate_limit_wait_seconds",
+            os.getenv("GITHUB_MAX_RATE_LIMIT_WAIT_SECONDS"),
+        )
+        self._max_wait_seconds = (
+            float(raw_max_wait)
+            if raw_max_wait not in (None, "")
+            else None
+        )
+
         self.logger = setup_logger(info=log_info, debug=log_debug)
         self.headers = frozendict.frozendict(github_api.create_headers(github_token))
         self.repositories = None
+        self._stopped_early = False
+        self._repositories_df = None
         self._initital_configure_connection_execution = True
         self._duckdb_src_pull_requests_df = pd.DataFrame(columns=DEFAULT_PR_COLUMNS)
         self._duckdb_src_repositories_df = pd.DataFrame(columns=DEFAULT_REPO_COLUMNS)
@@ -211,7 +231,8 @@ class Plugin(BasePlugin):
 
     def _pull_requests_to_df(self, authors: set[str]):
         """
-        Fetches pull requests and returns a pandas dataframe
+        Fetches pull requests and their referenced repositories per author so that
+        an early stop due to rate limits or timeout keeps PRs and repositories consistent.
 
         Parameters
         ----------
@@ -222,29 +243,107 @@ class Plugin(BasePlugin):
         -------
         out - pd.DataFrame
         """
-        df = self.methods["pull_requests"](
-            initial_df=self._duckdb_src_pull_requests_df,
-            authors=authors,
-            headers=self.headers,
-            author_updates=self._duckdb_known_author_updates,
+        prs_df = self._duckdb_src_pull_requests_df
+        repos_df = self._duckdb_src_repositories_df
+        known_repos = set(repos_df["full_name"].dropna().tolist())
+        ordered_authors = github_api.sort_authors(
+            authors, self._duckdb_known_author_updates
         )
-        self.repositories = extract_repositories_from_pull_requests(df)
-        return df
+        completed_authors = 0
+
+        for author in ordered_authors:
+            last_update = self._duckdb_known_author_updates.get(author.lower())
+            try:
+                author_df = github_api.fetch_author_pull_requests(
+                    author=author,
+                    headers=self.headers,
+                    last_update=last_update,
+                    deadline=self._deadline,
+                    max_wait_seconds=self._max_wait_seconds,
+                )
+                if author_df is not None and not author_df.empty:
+                    author_repos = extract_repositories_from_pull_requests(author_df)
+                    missing_repos = sorted(
+                        repo
+                        for repo in author_repos
+                        if pd.notna(repo) and repo not in known_repos
+                    )
+                    for repo in missing_repos:
+                        repo_df = github_api.fetch_single_repository(
+                            repository=repo,
+                            headers=self.headers,
+                            deadline=self._deadline,
+                            max_wait_seconds=self._max_wait_seconds,
+                        )
+                        repos_df = github_api._prep_and_concat_dfs(repos_df, repo_df)
+                        known_repos.add(repo)
+                        if "full_name" in repo_df.columns:
+                            known_repos.update(
+                                repo_df["full_name"].dropna().tolist()
+                            )
+                    prs_df = github_api._prep_and_concat_dfs(prs_df, author_df)
+                    counter = len(author_df)
+                else:
+                    counter = 0
+                completed_authors += 1
+                self.logger.info(
+                    f"Handle '{author}' - Fetched {counter} new pull requests {'since ' + last_update if last_update else ''}"
+                )
+            except github_api.RateLimitBudgetExceeded as exc:
+                self._stopped_early = True
+                remaining_authors = len(ordered_authors) - completed_authors
+                self.logger.warning(
+                    "Stopping early (%s). Saved data for %d/%d authors; %d author(s) deferred to next run.",
+                    exc,
+                    completed_authors,
+                    len(ordered_authors),
+                    remaining_authors,
+                )
+                break
+
+        self._repositories_df = repos_df
+        self.repositories = extract_repositories_from_pull_requests(prs_df)
+        return prs_df
 
     def _repositories_to_df(self):
         """
-        Fetches repositories and returns a pandas dataframe
+        Fetches any remaining repositories not already loaded with pull requests
+        and returns a pandas dataframe.
 
         Returns
         -------
         out - pd.DataFrame
         """
-        filtered_repositories = self._filter_out_duckdb_repositories(
-            repositories=self.repositories
+        base_repos_df = (
+            self._repositories_df
+            if self._repositories_df is not None
+            else self._duckdb_src_repositories_df
         )
+        if self.repositories is None:
+            return base_repos_df
+
+        existing_full_names = set(base_repos_df["full_name"].dropna().tolist())
+        filtered_repositories = {
+            repo
+            for repo in self.repositories
+            if pd.notna(repo) and repo not in existing_full_names
+        }
+        if not filtered_repositories:
+            return base_repos_df
+
+        if self._stopped_early:
+            self.logger.warning(
+                "Skipping %d remaining repository fetch(es) because fetch budget/rate limit was reached.",
+                len(filtered_repositories),
+            )
+            return base_repos_df
+
         df = self.methods["repositories"](
-            initial_df=self._duckdb_src_repositories_df,
+            initial_df=base_repos_df,
             repositories=filtered_repositories,
             headers=self.headers,
+            deadline=self._deadline,
+            max_wait_seconds=self._max_wait_seconds,
         )
+        self._repositories_df = df
         return df

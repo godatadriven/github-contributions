@@ -9,47 +9,103 @@ from requests.models import Response
 GITHUB_API_BASE_URL = "https://api.github.com"
 
 
-def wait_for_rate_limit_to_reset(response: Response):
-    """Wait for the rate limit to reset.
+class RateLimitBudgetExceeded(Exception):
+    """Raised when a rate-limit wait or request would exceed the allowed budget."""
+
+
+def _is_rate_limit_response(response: Response) -> bool:
+    """Return True if the HTTP response indicates a primary or secondary rate limit."""
+    if response.status_code == 429:
+        return True
+    if response.headers.get("X-RateLimit-Remaining") == "0":
+        return True
+    if response.status_code == 403:
+        if response.headers.get("Retry-After") is not None:
+            return True
+        try:
+            message = response.json().get("message", "")
+        except ValueError:
+            message = ""
+        if "rate limit" in message.lower():
+            return True
+    return False
+
+
+def wait_for_rate_limit_to_reset(
+    response: Response,
+    deadline: Optional[float] = None,
+    max_wait_seconds: Optional[float] = None,
+) -> None:
+    """Wait for the rate limit to reset, or stop if waiting exceeds the budget.
 
     Parameters
     ----------
     response : Response
         The response
+    deadline : Optional[float]
+        Monotonic timestamp after which no new requests or waits should occur
+    max_wait_seconds : Optional[float]
+        Maximum number of seconds allowed for a single rate-limit wait
 
     Raises
     ------
-    request.Error :
+    RateLimitBudgetExceeded :
+        If waiting for the rate limit reset would exceed the configured budget
+    requests.HTTPError :
         The requests error if the rate limit is not the issue
     """
     wait_buffer = 5
-    # The secondary rate limit is found through the following message
-    rate_limit_exceeded_message = (
-        "You have exceeded a secondary rate limit. "
-        "Please wait a few minutes before you try again."
-    )
-
     logger = logging.getLogger(__name__)
 
-    rate_limit = response.headers.get("X-RateLimit-Remaining")
-    message = response.json().get("message")
-
-    if rate_limit == "0" or message == rate_limit_exceeded_message:
-        rate_limit_reset = int(response.headers.get("X-RateLimit-Reset"))
-        wait_time = int(rate_limit_reset - time.time() + wait_buffer + 1)
-        logger.info("Waiting %s seconds for Github API rate limit to reset", wait_time)
-        time.sleep(max(wait_time, wait_buffer))
-    else:
+    if not _is_rate_limit_response(response):
         response.raise_for_status()
+        return
+
+    retry_after = response.headers.get("Retry-After")
+    rate_limit_reset = response.headers.get("X-RateLimit-Reset")
+
+    if retry_after is not None:
+        wait_time = max(int(float(retry_after)) + wait_buffer, wait_buffer)
+    elif rate_limit_reset is not None:
+        wait_time = max(
+            int(int(rate_limit_reset) - time.time() + wait_buffer + 1),
+            wait_buffer,
+        )
+    else:
+        wait_time = 60 + wait_buffer
+
+    if max_wait_seconds is not None and wait_time > max_wait_seconds:
+        raise RateLimitBudgetExceeded(
+            f"Rate limit reset wait ({wait_time}s) exceeds max wait ({int(max_wait_seconds)}s)"
+        )
+
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if wait_time >= remaining:
+            raise RateLimitBudgetExceeded(
+                f"Rate limit reset wait ({wait_time}s) exceeds remaining runtime budget ({max(0, int(remaining))}s)"
+            )
+
+    logger.info("Waiting %s seconds for Github API rate limit to reset", wait_time)
+    time.sleep(wait_time)
 
 
-def paginate(url: str, **request_arguments: Any) -> Response:
+def paginate(
+    url: str,
+    deadline: Optional[float] = None,
+    max_wait_seconds: Optional[float] = None,
+    **request_arguments: Any,
+) -> Response:
     """Paginate a request
 
     Parameters
     ------------
     url : str
         The url to paginate
+    deadline : Optional[float]
+        Monotonic timestamp after which no new requests should be started
+    max_wait_seconds : Optional[float]
+        Maximum number of seconds allowed for a single rate-limit wait
     request_arguments : Any
         The request arguments
 
@@ -63,10 +119,22 @@ def paginate(url: str, **request_arguments: Any) -> Response:
     logger = logging.getLogger(__name__)
 
     while match_next:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise RateLimitBudgetExceeded(
+                "Runtime budget exceeded before starting next request"
+            )
         logger.debug(f"Doing request towards: {url}")
         response = requests.get(url, **request_arguments)
         while not response.ok:
-            wait_for_rate_limit_to_reset(response)
+            wait_for_rate_limit_to_reset(
+                response,
+                deadline=deadline,
+                max_wait_seconds=max_wait_seconds,
+            )
+            if deadline is not None and time.monotonic() >= deadline:
+                raise RateLimitBudgetExceeded(
+                    "Runtime budget exceeded before retrying request"
+                )
             response = requests.get(url, **request_arguments)
 
         yield response
@@ -131,12 +199,75 @@ def _prep_and_concat_dfs(
     return final_df
 
 
+def sort_authors(
+    authors: set[str], author_updates: dict[str, str]
+) -> list[str]:
+    """Sort authors so unfetched authors come first, then stalest updates first."""
+    return sorted(
+        authors,
+        key=lambda author: (
+            author.lower() in author_updates,
+            author_updates.get(author.lower(), ""),
+            author.lower(),
+        ),
+    )
+
+
+def fetch_author_pull_requests(
+    author: str,
+    headers: dict[str, str],
+    last_update: Optional[str] = None,
+    per_page: int = 100,
+    deadline: Optional[float] = None,
+    max_wait_seconds: Optional[float] = None,
+) -> Optional[pd.DataFrame]:
+    """Fetch all pages of public pull requests for a single author."""
+    search_url = (
+        f"{GITHUB_API_BASE_URL}/search/issues?per_page={per_page}&q=is:public+is:pr"
+    )
+    url = f"{search_url}+author:{author}{'+created:>' + last_update if last_update else ''}"
+    page_dfs: list[pd.DataFrame] = []
+    for response in paginate(
+        url,
+        headers=headers,
+        deadline=deadline,
+        max_wait_seconds=max_wait_seconds,
+    ):
+        if items := response.json().get("items"):
+            page_dfs.append(pd.json_normalize(items))
+
+    if not page_dfs:
+        return None
+    return pd.concat(page_dfs, axis=0, ignore_index=True)
+
+
+def fetch_single_repository(
+    repository: str,
+    headers: dict[str, str],
+    deadline: Optional[float] = None,
+    max_wait_seconds: Optional[float] = None,
+) -> pd.DataFrame:
+    """Fetch metadata for a single repository."""
+    repo_url = f"{GITHUB_API_BASE_URL}/repos/{repository}"
+    repo_dfs: list[pd.DataFrame] = []
+    for response in paginate(
+        repo_url,
+        headers=headers,
+        deadline=deadline,
+        max_wait_seconds=max_wait_seconds,
+    ):
+        repo_dfs.append(pd.json_normalize(response.json()))
+    return pd.concat(repo_dfs, axis=0, ignore_index=True)
+
+
 def search_author_public_pull_requests(
     initial_df: pd.DataFrame,
     authors: set[str],
     headers: dict[str, str],
     author_updates: dict[str, str],
     per_page: int = 100,
+    deadline: Optional[float] = None,
+    max_wait_seconds: Optional[float] = None,
 ) -> pd.DataFrame:
     """Search for the public pull requests of an author.
 
@@ -145,7 +276,7 @@ def search_author_public_pull_requests(
     initial_df:
         Initial dataframe can come from the already existing data in duckdb (incremental load)
         Or a newly initialized dataframe with only the specified columns
-    authors : str
+    authors : set[str]
         The authors
     headers : dict[str, str]
         The API call headers
@@ -153,6 +284,10 @@ def search_author_public_pull_requests(
         Dictionary of GitHub handle : latest update for incremental runs
     per_page : int (default: 100)
         The number of results returned per page
+    deadline : Optional[float]
+        Monotonic timestamp after which fetching stops and returns data collected so far
+    max_wait_seconds : Optional[float]
+        Maximum number of seconds allowed for a single rate-limit wait
 
     Returns
     -------
@@ -160,18 +295,33 @@ def search_author_public_pull_requests(
         The author's public pull requests
     """
     logger = logging.getLogger(__name__)
-    search_url = (
-        f"{GITHUB_API_BASE_URL}/search/issues?per_page={per_page}&q=is:public+is:pr"
-    )
-    for author in list(authors):
-        counter = 0
+    ordered_authors = sort_authors(authors, author_updates)
+    completed = 0
+    for author in ordered_authors:
         last_update = author_updates.get(author.lower())
-        url = f"{search_url}+author:{author}{'+created:>' + last_update if last_update else ''}"
-        for response in paginate(url, headers=headers):
-            if items := response.json().get("items"):
-                page_df = pd.json_normalize(items)
-                counter += len(page_df)
-                initial_df = _prep_and_concat_dfs(initial_df, page_df)
+        try:
+            author_df = fetch_author_pull_requests(
+                author=author,
+                headers=headers,
+                last_update=last_update,
+                per_page=per_page,
+                deadline=deadline,
+                max_wait_seconds=max_wait_seconds,
+            )
+        except RateLimitBudgetExceeded as exc:
+            logger.warning(
+                "Stopping pull request fetch early (%s). Completed %d/%d authors.",
+                exc,
+                completed,
+                len(ordered_authors),
+            )
+            break
+
+        counter = 0
+        if author_df is not None and not author_df.empty:
+            counter = len(author_df)
+            initial_df = _prep_and_concat_dfs(initial_df, author_df)
+        completed += 1
         logger.info(
             f"Handle '{author}' - Fetched {counter} new pull requests {'since ' + last_update if last_update else ''}"
         )
@@ -182,6 +332,8 @@ def get_repository(
     initial_df: pd.DataFrame,
     repositories: set[str],
     headers: dict[str, str],
+    deadline: Optional[float] = None,
+    max_wait_seconds: Optional[float] = None,
 ) -> pd.DataFrame:
     """Get a repository.
 
@@ -190,19 +342,39 @@ def get_repository(
     initial_df:
         Initial dataframe can come from the already existing data in duckdb (incremental load)
         Or a newly initialized dataframe with only the specified columns
-    repositories : str
+    repositories : set[str]
         The full name of the repositories, like "{owner}/{repo}".
     headers : dict[str, str]
         The API call headers
+    deadline : Optional[float]
+        Monotonic timestamp after which fetching stops and returns data collected so far
+    max_wait_seconds : Optional[float]
+        Maximum number of seconds allowed for a single rate-limit wait
 
     Returns
     -------
     out : pd.DataFrame
         The repository
     """
-    repo_url = f"{GITHUB_API_BASE_URL}/repos"
-    for repository in repositories:
-        for response in paginate(f"{repo_url}/{repository}", headers=headers):
-            repo_df = pd.json_normalize(response.json())
-            initial_df = _prep_and_concat_dfs(initial_df, repo_df)
+    logger = logging.getLogger(__name__)
+    ordered_repos = sorted(repositories)
+    completed = 0
+    for repository in ordered_repos:
+        try:
+            repo_df = fetch_single_repository(
+                repository=repository,
+                headers=headers,
+                deadline=deadline,
+                max_wait_seconds=max_wait_seconds,
+            )
+        except RateLimitBudgetExceeded as exc:
+            logger.warning(
+                "Stopping repository fetch early (%s). Completed %d/%d repositories.",
+                exc,
+                completed,
+                len(ordered_repos),
+            )
+            break
+        initial_df = _prep_and_concat_dfs(initial_df, repo_df)
+        completed += 1
     return initial_df
