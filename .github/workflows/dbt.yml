@@ -14,6 +14,9 @@ env:
   # can finish and upload all data collected so far.
   GITHUB_FETCH_TIMEOUT_SECONDS: '18000'
 
+permissions:
+  contents: read
+
 jobs:
   dbt:
     runs-on: ubuntu-24.04
@@ -39,6 +42,7 @@ jobs:
           name: ${{ env.DUCKDB_PATH }}
           workflow: dbt.yml
           workflow_conclusion: success
+          branch: main
         continue-on-error: true
 
       - name: dbt build

@@ -18,7 +18,7 @@ function GlobalSpinner({
             }}
         >
             <CircularProgress />
-            {!!text && <Typography variant="h6" marginLeft="20px">{text}</Typography>}
+            {!!text && <Typography variant="h6" sx={{ marginLeft: '20px' }}>{text}</Typography>}
         </Container>);
 }
 

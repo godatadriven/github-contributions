@@ -7,6 +7,9 @@ on:
 env:
   WORKING_DIRECTORY: ./webapp
 
+permissions:
+  contents: read
+
 jobs:
   ci:
     runs-on: ubuntu-latest

@@ -8,6 +8,9 @@ on:
 env:
   DUCKDB_PATH: github_contributions.duckdb
 
+permissions:
+  contents: read
+
 jobs:
   soda_scan:
     runs-on: ubuntu-latest
@@ -22,6 +25,7 @@ jobs:
           name: ${{ env.DUCKDB_PATH }}
           workflow: dbt.yml
           workflow_conclusion: success
+          branch: main
 
       - name: Perform Soda Scan
         uses: sodadata/soda-github-action@v1.0.2
