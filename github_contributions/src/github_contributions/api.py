@@ -1,7 +1,7 @@
 import logging
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 import pandas as pd
 import requests
 from requests.models import Response
@@ -188,14 +188,14 @@ def _prep_and_concat_dfs(
     out : pd.DataFrame
         concat of both dataframes
     """
-    api_df.rename(
+    api_df = api_df.rename(
         columns={column: column.replace(".", "_") for column in api_df.columns},
-        inplace=True,
     )
     new_df = pd.concat((initial_df, api_df), axis=0)
     final_df = new_df[initial_df.columns]
-    final_df.reset_index(drop=True, inplace=True)
-    final_df.fillna('', inplace=True)
+    if "id" in final_df.columns:
+        final_df = final_df.drop_duplicates(subset=["id"], keep="last")
+    final_df = final_df.reset_index(drop=True).fillna("")
     return final_df
 
 
@@ -213,6 +213,84 @@ def sort_authors(
     )
 
 
+def iter_author_pull_requests(
+    author: str,
+    headers: dict[str, str],
+    last_update: Optional[str] = None,
+    per_page: int = 100,
+    deadline: Optional[float] = None,
+    max_wait_seconds: Optional[float] = None,
+) -> Iterator[pd.DataFrame]:
+    """Yield pages of public pull requests for a single author, oldest to newest.
+
+    Uses ``sort=updated&order=asc`` and advances an ``updated:>={cursor}`` window
+    whenever a search query hits GitHub's 1,000-result cap so authors with more
+    than 1,000 PRs are fetched completely and partial runs can resume without gaps.
+    """
+    logger = logging.getLogger(__name__)
+    cursor = last_update
+    seen_ids: set[Any] = set()
+
+    while True:
+        query = f"is:public+is:pr+author:{author}"
+        if cursor:
+            query += f"+updated:>={cursor}"
+        url = (
+            f"{GITHUB_API_BASE_URL}/search/issues"
+            f"?sort=updated&order=asc&per_page={per_page}&q={query}"
+        )
+
+        window_count = 0
+        total_count = 0
+        last_item_updated_at: Optional[str] = None
+
+        for response in paginate(
+            url,
+            headers=headers,
+            deadline=deadline,
+            max_wait_seconds=max_wait_seconds,
+        ):
+            payload = response.json()
+            total_count = payload.get("total_count", total_count)
+            items = payload.get("items") or []
+            if not items:
+                break
+
+            window_count += len(items)
+            last_item_updated_at = (
+                items[-1].get("updated_at") or last_item_updated_at
+            )
+
+            new_items = [
+                item for item in items if item.get("id") not in seen_ids
+            ]
+            for item in new_items:
+                if "id" in item:
+                    seen_ids.add(item["id"])
+
+            if new_items:
+                yield pd.json_normalize(new_items)
+
+        if (
+            window_count == 0
+            or window_count >= total_count
+            or not last_item_updated_at
+        ):
+            break
+
+        if last_item_updated_at == cursor:
+            logger.warning(
+                "Handle '%s' - Stopping search window pagination because cursor '%s' did not advance (%d/%d results).",
+                author,
+                cursor,
+                window_count,
+                total_count,
+            )
+            break
+
+        cursor = last_item_updated_at
+
+
 def fetch_author_pull_requests(
     author: str,
     headers: dict[str, str],
@@ -222,20 +300,16 @@ def fetch_author_pull_requests(
     max_wait_seconds: Optional[float] = None,
 ) -> Optional[pd.DataFrame]:
     """Fetch all pages of public pull requests for a single author."""
-    search_url = (
-        f"{GITHUB_API_BASE_URL}/search/issues?per_page={per_page}&q=is:public+is:pr"
+    page_dfs = list(
+        iter_author_pull_requests(
+            author=author,
+            headers=headers,
+            last_update=last_update,
+            per_page=per_page,
+            deadline=deadline,
+            max_wait_seconds=max_wait_seconds,
+        )
     )
-    url = f"{search_url}+author:{author}{'+created:>' + last_update if last_update else ''}"
-    page_dfs: list[pd.DataFrame] = []
-    for response in paginate(
-        url,
-        headers=headers,
-        deadline=deadline,
-        max_wait_seconds=max_wait_seconds,
-    ):
-        if items := response.json().get("items"):
-            page_dfs.append(pd.json_normalize(items))
-
     if not page_dfs:
         return None
     return pd.concat(page_dfs, axis=0, ignore_index=True)
