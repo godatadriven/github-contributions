@@ -6,5 +6,6 @@ models:
       - name: full_repository_name
         tests:
           - relationships:
-              to: ref('fct_repositories')
-              field: full_name
+              arguments:
+                to: ref('fct_repositories')
+                field: full_name

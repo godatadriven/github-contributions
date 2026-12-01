@@ -67,6 +67,15 @@ query($ids: [ID!]!) {
 }
 """
 
+
+def _is_copilot_login(login: Any) -> bool:
+    return isinstance(login, str) and login.lower() in {
+        "copilot",
+        "copilot-swe-agent",
+        "copilot-swe-agent[bot]",
+    }
+
+
 _COAUTHOR_LINE_RE = re.compile(
     r"^\s*co-authored-by:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE
 )
@@ -545,7 +554,7 @@ def iter_authors_pull_requests(
                     user = item.get("user")
                     if (
                         isinstance(user, dict)
-                        and (user.get("login") or "").lower() == "copilot"
+                        and _is_copilot_login(user.get("login"))
                     ):
                         resolved_author = _resolve_copilot_author_for_batch(
                             item=item,
@@ -990,6 +999,28 @@ def _pull_request_context(prs_df: pd.DataFrame, index: Any, node_id: str) -> str
     return f"{url!r} (node {node_id!r}, stored author {author!r})"
 
 
+def _is_missing_commit_author_user(path: list[Any], node: Any) -> bool:
+    if (
+        len(path) != 10
+        or path[2:4] != ["commits", "nodes"]
+        or path[5:8] != ["commit", "authors", "nodes"]
+        or path[9] != "user"
+    ):
+        return False
+    value = node
+    for key in path[2:-1]:
+        if isinstance(value, dict) and isinstance(key, str) and key in value:
+            value = value[key]
+        elif (
+            isinstance(value, list) and isinstance(key, int) and not isinstance(key, bool)
+            and 0 <= key < len(value)
+        ):
+            value = value[key]
+        else:
+            return False
+    return isinstance(value, dict) and "user" in value and value["user"] is None
+
+
 def _resolve_pr_nodes(
     payload: dict[str, Any],
     ids: list[str],
@@ -1007,6 +1038,7 @@ def _resolve_pr_nodes(
         raise RuntimeError("Pull request metadata lookup returned incomplete results")
     blocked: set[int] = set()
     not_found: set[int] = set()
+    logger = logging.getLogger(__name__)
     for error in payload.get("errors") or []:
         path = error.get("path") if isinstance(error, dict) else None
         extensions = error.get("extensions") if isinstance(error, dict) else None
@@ -1028,6 +1060,14 @@ def _resolve_pr_nodes(
             and nodes[position] is None
         ):
             not_found.add(position)
+        elif (
+            include_commits and position is not None and error.get("type") == "NOT_FOUND"
+            and _is_missing_commit_author_user(path, nodes[position])
+        ):
+            logger.warning(
+                "Commit author account unavailable for PR %s; retaining commit attribution.",
+                _pull_request_context(prs_df, indices[position], ids[position]),
+            )
         else:
             context = (
                 f" for {_pull_request_context(prs_df, indices[position], ids[position])}"
@@ -1039,7 +1079,6 @@ def _resolve_pr_nodes(
     resolved = list(nodes)
     deferred: set[int] = set()
     unavailable: set[int] = set()
-    logger = logging.getLogger(__name__)
     for position in sorted(blocked | not_found):
         context = _pull_request_context(prs_df, indices[position], ids[position])
         if "pull_request_url" not in prs_df.columns:
@@ -1168,10 +1207,22 @@ def verify_pull_request_metadata(
             signals = result.at[index, "agent_signals"]
             signals = signals if isinstance(signals, str) else ""
             attributed_agent = (
-                login.lower() == "copilot"
+                _is_copilot_login(login)
                 and current_login.lower() in authors
                 and "copilot_author" in signals.split(",")
             )
+            if (
+                _is_copilot_login(login)
+                and _is_copilot_login(current_login)
+                and "copilot_author" in signals.split(",")
+            ):
+                result.at[index, "search_author_login"] = current_login
+                result.at[index, "pr_metadata_verified"] = "search"
+                logger.warning(
+                    "Cannot identify the initiator of Copilot PR %s; retaining the search author.",
+                    _pull_request_context(result, index, node_id),
+                )
+                continue
             if not attributed_agent:
                 if login.lower() in authors and current_login.lower() != login.lower():
                     # The issue creator and PR author can be different users.
@@ -1226,7 +1277,7 @@ def verify_pull_request_metadata(
         pr_author = result.at[index, "pr_author_login"] if "pr_author_login" in result.columns else ""
         if (
             isinstance(signals, str) and "copilot_author" in signals.split(",")
-            and isinstance(pr_author, str) and pr_author.lower() == "copilot"
+            and _is_copilot_login(pr_author)
         ):
             author = pr_author
         if isinstance(author, str) and author.strip():
@@ -1300,8 +1351,8 @@ def detect_agent_attribution(pr_node: dict[str, Any]) -> tuple[list[str], list[s
     tools: set[str] = set()
     signals: set[str] = set()
 
-    author_login = ((pr_node.get("author") or {}).get("login") or "").lower()
-    if author_login == "copilot":
+    author_login = (pr_node.get("author") or {}).get("login")
+    if _is_copilot_login(author_login):
         tools.add("Copilot")
         signals.add("copilot_author")
 
