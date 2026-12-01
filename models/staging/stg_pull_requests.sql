@@ -156,4 +156,11 @@ select
     cast(performed_via_github_app as integer) as performed_via_github_app,
     cast(state_reason as integer) as state_reason,
     cast(score as double) as score,
+    cast(pr_author_login as varchar) as pr_author_login,
+    cast(head_ref_name as varchar) as head_ref_name,
+    cast(commit_authors as varchar) as commit_authors,
+    cast(co_authored_by as varchar) as co_authored_by,
+    cast(agent_tools as varchar) as agent_tools,
+    cast(agent_signals as varchar) as agent_signals,
+    cast(agent_enriched_updated_at as varchar) as agent_enriched_updated_at,
 from {{ ref("src_deduplicated_pull_requests") }}

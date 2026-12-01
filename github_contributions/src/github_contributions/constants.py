@@ -109,6 +109,13 @@ DEFAULT_PR_COLUMNS = [
     "performed_via_github_app",
     "state_reason",
     "score",
+    "pr_author_login",
+    "head_ref_name",
+    "commit_authors",
+    "co_authored_by",
+    "agent_tools",
+    "agent_signals",
+    "agent_enriched_updated_at",
 ]
 DEFAULT_REPO_COLUMNS = [
     "id",

@@ -109,6 +109,15 @@ class Plugin(BasePlugin):
             if raw_max_wait not in (None, "")
             else None
         )
+        raw_enrichment_since = plugin_config.get(
+            "agent_enrichment_since",
+            os.getenv("GITHUB_AGENT_ENRICHMENT_SINCE"),
+        )
+        self._agent_enrichment_since = (
+            str(raw_enrichment_since)
+            if raw_enrichment_since not in (None, "")
+            else github_api.DEFAULT_AGENT_ENRICHMENT_SINCE
+        )
 
         self.logger = setup_logger(info=log_info, debug=log_debug)
         self.headers = frozendict.frozendict(github_api.create_headers(github_token))
@@ -187,6 +196,9 @@ class Plugin(BasePlugin):
             self._duckdb_src_pull_requests_df = (
                 conn.cursor().execute(f"SELECT * FROM {PRS_TABLE}").df()
             )
+            for col in DEFAULT_PR_COLUMNS:
+                if col not in self._duckdb_src_pull_requests_df.columns:
+                    self._duckdb_src_pull_requests_df[col] = ""
             self._duckdb_src_repositories_df = (
                 conn.cursor().execute(f"SELECT * FROM {REPOS_TABLE}").df()
             )
@@ -302,6 +314,14 @@ class Plugin(BasePlugin):
                     remaining_authors,
                 )
                 break
+
+        prs_df = github_api.enrich_pull_requests_agent_signals(
+            prs_df=prs_df,
+            headers=self.headers,
+            since=self._agent_enrichment_since,
+            deadline=self._deadline,
+            max_wait_seconds=self._max_wait_seconds,
+        )
 
         self._repositories_df = repos_df
         self.repositories = extract_repositories_from_pull_requests(prs_df)
