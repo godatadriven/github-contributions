@@ -24,6 +24,7 @@ select
     pull_requests.draft,
     pull_requests.comments,
     pull_requests.created_at,
+    pull_requests.pr_metadata_verified,
     pull_requests.updated_at,
     pull_requests.closed_at,
     pull_requests.pull_request_merged_at as merged_at,
