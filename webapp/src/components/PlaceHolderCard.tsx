@@ -13,7 +13,7 @@ const PlaceholderCard = ({
     loading
 }: PlaceHolderCardProps) => {
     return (
-        <Card>
+        <Card sx={{ height: '100%' }}>
             <CardContent>
                 {loading ? (
                     <GlobalSpinner />

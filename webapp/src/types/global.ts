@@ -21,9 +21,19 @@ export interface Counter {
     amount: number;
 }
 
+export interface PullRequestCounter extends Counter {
+    aiAssisted: number;
+}
+
 export interface OrderedCounter<T> {
     orderedField: T;
     amount: number;
+}
+
+export interface StackedOrderedCounter<T> {
+    orderedField: T;
+    artisanal: number;
+    aiAssisted: number;
 }
 
 export interface SelectBoxItem {

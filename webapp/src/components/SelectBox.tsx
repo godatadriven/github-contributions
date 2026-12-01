@@ -17,12 +17,14 @@ function SelectBox({
         onChangeValue(event.target.value);
     }
     
+    const idPrefix = label.toLowerCase().replace(/\s+/g, '-');
+
     return (
         <FormControl fullWidth>
-            <InputLabel id="demo-simple-select-label">{label}</InputLabel>
+            <InputLabel id={`${idPrefix}-select-label`}>{label}</InputLabel>
             <Select
-                labelId="demo-simple-select-label"
-                id="demo-simple-select"
+                labelId={`${idPrefix}-select-label`}
+                id={`${idPrefix}-select`}
                 value={value}
                 label={label}
                 onChange={onChange}
