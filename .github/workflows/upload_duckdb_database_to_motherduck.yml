@@ -13,9 +13,13 @@ env:
   DUCKDB_PATH: github_contributions.duckdb
   DUCKDB_VERSION: v0.10.0
 
+permissions:
+  contents: read
+
 jobs:
   upload:
     runs-on: ubuntu-latest
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')
     steps:
       - uses: actions/checkout@v7
 
@@ -25,6 +29,8 @@ jobs:
           name: ${{ env.DUCKDB_PATH }}
           workflow: dbt.yml
           workflow_conclusion: success
+          branch: main
+          path: ${{ runner.temp }}/duckdb
 
       - name: Install duckdb
         run: |
@@ -34,6 +40,6 @@ jobs:
       - name: Upload duckdb database to Motherduck
         run: |
           ./duckdb -c ".open md:" -s "DROP DATABASE IF EXISTS ${{ env.DUCKDB_DATABASE }}"
-          ./duckdb -c ".open md:" -s "CREATE DATABASE ${{ env.DUCKDB_DATABASE }} FROM '${{ env.DUCKDB_PATH }}'"
+          ./duckdb -c ".open md:" -s "CREATE DATABASE ${{ env.DUCKDB_DATABASE }} FROM '${{ runner.temp }}/duckdb/${{ env.DUCKDB_PATH }}'"
         env:
           motherduck_token: ${{ secrets.MOTHERDUCK_TOKEN }}

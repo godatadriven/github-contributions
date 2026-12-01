@@ -1,11 +1,10 @@
 import { ApexChartEventOpts, ApexOptions } from 'apexcharts';
 import { Counter, OrderedCounter, PullRequestCounter, StackedOrderedCounter } from '../../types/global.ts';
+import { Grid, Typography, useTheme } from '@mui/material';
 import { QueryFilter, useQueryFilter } from '../../hooks/useQueryFilter.ts';
-import { Typography, useTheme } from '@mui/material';
 import { runQuery, useDuckDb } from 'duckdb-wasm-kit';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
-import Grid from '@mui/material/GridLegacy';
 import PlaceholderCard from '../../components/PlaceHolderCard.tsx';
 import ReactApexChart from 'react-apexcharts';
 import SelectBox from '../../components/SelectBox.tsx';
@@ -427,7 +426,7 @@ function Home() {
         <Grid container spacing={2}>
             {allDataLoaded && (
                 <>
-                    <Grid item xs={12} sm={6} md={2}>
+                    <Grid size={{ xs: 12, sm: 6, md: 2 }}>
                         <SelectBox
                             label="Organization"
                             value={organization}
@@ -435,7 +434,7 @@ function Home() {
                             onChangeValue={setOrganization}
                         />
                     </Grid>
-                    <Grid item xs={12} sm={6} md={2}>
+                    <Grid size={{ xs: 12, sm: 6, md: 2 }}>
                         <SelectBox
                             label="Author"
                             value={author}
@@ -443,7 +442,7 @@ function Home() {
                             onChangeValue={setAuthor}
                         />
                     </Grid>
-                    <Grid item xs={12} sm={6} md={2}>
+                    <Grid size={{ xs: 12, sm: 6, md: 2 }}>
                         <SelectBox
                             label="Repository owner"
                             value={repositoryOwner}
@@ -451,7 +450,7 @@ function Home() {
                             onChangeValue={setRepositoryOwner}
                         />
                     </Grid>
-                    <Grid item xs={12} sm={6} md={2}>
+                    <Grid size={{ xs: 12, sm: 6, md: 2 }}>
                         <SelectBox
                             label="Repository"
                             value={repository}
@@ -459,7 +458,7 @@ function Home() {
                             onChangeValue={setRepository}
                         />
                     </Grid>
-                    <Grid item xs={12} sm={6} md={2}>
+                    <Grid size={{ xs: 12, sm: 6, md: 2 }}>
                         <SelectBox
                             label="Year"
                             value={year}
@@ -467,7 +466,7 @@ function Home() {
                             onChangeValue={setYear}
                         />
                     </Grid>
-                    <Grid item xs={12} sm={6} md={2}>
+                    <Grid size={{ xs: 12, sm: 6, md: 2 }}>
                         <Slider
                             label="Minimum Stars"
                             sliderProps={{
@@ -483,7 +482,7 @@ function Home() {
                             }}
                         />
                     </Grid>
-                    <Grid item xs={12} sm={6} md={4}>
+                    <Grid size={{ xs: 12, sm: 6, md: 4 }}>
                         <PlaceholderCard title="Total PRs" loading={loadingPullRequests}>
                             <Typography variant="h4">{pullRequestCount?.[0].amount}</Typography>
                             <Typography variant="caption" color="text.secondary">
@@ -491,17 +490,17 @@ function Home() {
                             </Typography>
                         </PlaceholderCard>
                     </Grid>
-                    <Grid item xs={12} sm={6} md={4}>
+                    <Grid size={{ xs: 12, sm: 6, md: 4 }}>
                         <PlaceholderCard title="Total Repositories" loading={loadingRepositories}>
                             <Typography variant="h4">{repositoryCount?.[0].amount}</Typography>
                         </PlaceholderCard>
                     </Grid>
-                    <Grid item xs={12} sm={6} md={4}>
+                    <Grid size={{ xs: 12, sm: 6, md: 4 }}>
                         <PlaceholderCard title="Total Contributors" loading={loadingContributors}>
                             <Typography variant="h4">{contributorCount?.[0].amount}</Typography>
                         </PlaceholderCard>
                     </Grid>
-                    <Grid item xs={12} sm={6} md={6}>
+                    <Grid size={{ xs: 12, sm: 6, md: 6 }}>
                         <PlaceholderCard title={`Pull requests per week (${selectedYear ?? 'past year'})`} loading={loadingWeeklyData}>
                             <ReactApexChart
                                 options={{
@@ -527,7 +526,7 @@ function Home() {
                             />
                         </PlaceholderCard>
                     </Grid>
-                    <Grid item xs={12} sm={6} md={6}>
+                    <Grid size={{ xs: 12, sm: 6, md: 6 }}>
                         <PlaceholderCard title={`Pull requests per month (${selectedYear ?? 'past year'})`} loading={loadingMonthlyData}>
                             <ReactApexChart
                                 options={{
@@ -553,7 +552,7 @@ function Home() {
                             />
                         </PlaceholderCard>
                     </Grid>
-                    <Grid item xs={12} sm={12} md={12}>
+                    <Grid size={{ xs: 12, sm: 12, md: 12 }}>
                         <PlaceholderCard title="Top 100 Contributed Repositories" loading={loadingPerRepoData}>
                             <ReactApexChart
                                 options={{

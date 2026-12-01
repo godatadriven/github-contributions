@@ -12,6 +12,9 @@ env:
   DUCKDB_PATH: github_contributions.duckdb
   PYTHON_VERSION: '3.12'
 
+permissions:
+  contents: read
+
 jobs:
   soda_scan:
     runs-on: ubuntu-latest
@@ -25,6 +28,8 @@ jobs:
           name: ${{ env.DUCKDB_PATH }}
           workflow: dbt.yml
           workflow_conclusion: success
+          branch: main
+          path: ${{ runner.temp }}/duckdb
 
       - name: Setup Python
         uses: actions/setup-python@v6
@@ -41,4 +46,5 @@ jobs:
         env:
           SODA_CLOUD_API_KEY: ${{ secrets.SODA_CLOUD_API_KEY }}
           SODA_CLOUD_API_SECRET: ${{ secrets.SODA_CLOUD_API_SECRET }}
+          DUCKDB_PATH: ${{ runner.temp }}/duckdb/${{ env.DUCKDB_PATH }}
           SCHEMA: main
