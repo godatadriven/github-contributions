@@ -1066,6 +1066,17 @@ def _ip_restricted_payload(nodes, position):
     }
 
 
+def _not_found_payload(nodes, position):
+    return {
+        "data": {"nodes": nodes},
+        "errors": [{
+            "type": "NOT_FOUND",
+            "path": ["nodes", position],
+            "message": "Could not resolve the node",
+        }],
+    }
+
+
 def _rest_pr(node_id):
     return {
         "node_id": node_id,
@@ -1081,6 +1092,76 @@ def _rest_pr(node_id):
         "head": {"ref": "copilot/fix"},
         "body": "",
     }
+
+
+def test_missing_node_is_excluded_and_retried_without_losing_other_results(caplog):
+    df = pd.DataFrame([
+        {
+            "node_id": "PR_good", "user_login": "alice", "agent_signals": "",
+            "created_at": "", "pr_author_login": "", "pr_metadata_verified": "",
+        },
+        {
+            "node_id": "PR_missing", "user_login": "alice", "agent_signals": "",
+            "created_at": "2023-01-01", "pr_author_login": "",
+            "search_author_login": "alice", "pr_metadata_verified": "search",
+            "html_url": "https://github.com/org/repo/pull/1",
+            "pull_request_url": "https://api.github.com/repos/org/repo/pulls/1",
+        },
+    ])
+    payload = _not_found_payload([
+        {"id": "PR_good", "createdAt": "2024-01-01T00:00:00Z", "author": {"login": "alice"}},
+        None,
+    ], 1)
+    with (
+        mock.patch("github_contributions.api.graphql_request", return_value=payload),
+        mock.patch("github_contributions.api.requests.get", return_value=_make_response(status_code=404)) as get,
+    ):
+        result = api.verify_pull_request_metadata(df, {"alice"}, {})
+    assert list(result["pr_metadata_verified"]) == ["true", "unavailable"]
+    assert len(result) == 2
+    assert "https://github.com/org/repo/pull/1" in caplog.text
+    assert "PR_missing" in caplog.text
+    assert "alice" in caplog.text
+    get.assert_called_once()
+
+    retry = {"data": {"nodes": [{
+        "id": "PR_missing", "createdAt": "2024-02-02T00:00:00Z",
+        "author": {"login": "alice"},
+    }]}}
+    with mock.patch("github_contributions.api.graphql_request", return_value=retry):
+        recovered = api.verify_pull_request_metadata(result, {"alice"}, {})
+    assert list(recovered["pr_metadata_verified"]) == ["true", "true"]
+    assert recovered.iloc[1]["created_at"] == "2024-02-02T00:00:00Z"
+
+
+def test_missing_node_uses_rest_when_pr_is_still_available():
+    df = pd.DataFrame([{
+        "node_id": "PR_missing", "user_login": "alice", "agent_signals": "",
+        "created_at": "", "pr_author_login": "",
+        "pull_request_url": "https://api.github.com/repos/org/repo/pulls/1",
+    }])
+    with (
+        mock.patch("github_contributions.api.graphql_request", return_value=_not_found_payload([None], 0)),
+        mock.patch("github_contributions.api.requests.get", return_value=_make_response(
+            json_data=_rest_pr("PR_missing")
+        )),
+    ):
+        result = api.verify_pull_request_metadata(df, {"alice"}, {})
+    assert result.iloc[0]["pr_metadata_verified"] == "true"
+    assert result.iloc[0]["created_at"] == "2024-02-02T00:00:00Z"
+
+
+def test_unexpected_graphql_error_identifies_the_affected_pr():
+    df = pd.DataFrame([{
+        "node_id": "PR_1", "user_login": "alice", "agent_signals": "",
+        "html_url": "https://github.com/org/repo/pull/1",
+    }])
+    payload = {"data": {"nodes": [None]}, "errors": [{
+        "type": "FORBIDDEN", "path": ["nodes", 0], "message": "Other restriction",
+    }]}
+    with mock.patch("github_contributions.api.graphql_request", return_value=payload):
+        with pytest.raises(RuntimeError, match=r"org/repo/pull/1.*PR_1.*alice"):
+            api.verify_pull_request_metadata(df, {"alice"}, {})
 
 
 def test_verify_metadata_uses_rest_for_only_ip_restricted_nodes(caplog):
@@ -1304,6 +1385,10 @@ def test_staging_includes_search_only_pr_with_matched_author():
             "pr_metadata_verified": "true",
         },
         {**base, "id": 3, "number": 3, "user_login": "unverified"},
+        {
+            **base, "id": 4, "number": 4, "user_login": "alice",
+            "pr_metadata_verified": "unavailable",
+        },
     ])
     connection = duckdb.connect()
     connection.register("fixture", df)
@@ -1630,6 +1715,63 @@ def test_plugin_preserves_verified_snapshot_when_update_is_restricted():
         still_deferred = api.verify_pull_request_metadata(result, {"alice"}, {})
     assert query.call_args.kwargs["variables"]["ids"] == ["PR_blocked"]
     assert still_deferred.iloc[0]["pr_metadata_verified"] == "retry"
+
+
+def test_missing_updated_pr_does_not_restore_stale_verified_snapshot():
+    Plugin = _import_plugin_class()
+    plugin = Plugin()
+    plugin.initialize({})
+    plugin._duckdb_src_pull_requests_df = pd.DataFrame([{
+        **{col: "" for col in DEFAULT_PR_COLUMNS},
+        "id": 1, "node_id": "PR_missing", "user_login": "alice",
+        "html_url": "https://github.com/org/repo/pull/1",
+        "pull_request_url": "https://api.github.com/repos/org/repo/pulls/1",
+        "updated_at": "2025-01-01T00:00:00Z", "pr_metadata_verified": "true",
+    }])
+    page = pd.DataFrame([{
+        "id": 1, "node_id": "PR_missing", "user.login": "alice",
+        "html_url": "https://github.com/org/repo/pull/1",
+        "pull_request.url": "https://api.github.com/repos/org/repo/pulls/1",
+        "updated_at": "2026-01-01T00:00:00Z",
+    }])
+    with (
+        mock.patch("github_contributions.api.iter_author_pull_requests", return_value=iter([page])),
+        mock.patch("github_contributions.api.graphql_request", return_value=_not_found_payload([None], 0)),
+        mock.patch("github_contributions.api.requests.get", return_value=_make_response(status_code=404)),
+        mock.patch("github_contributions.api.fetch_single_repository") as fetch,
+    ):
+        result = plugin._pull_requests_to_df({"alice"})
+    assert len(result) == 1
+    assert result.iloc[0]["pr_metadata_verified"] == "unavailable"
+    assert result.iloc[0]["updated_at"] == "2026-01-01T00:00:00Z"
+    fetch.assert_not_called()
+
+
+def test_agent_enrichment_excludes_missing_pr_and_continues():
+    df = pd.DataFrame([
+        {
+            "node_id": "PR_good", "user_login": "alice", "pr_metadata_verified": "true",
+            "updated_at": "2026-02-01T00:00:00Z",
+            "html_url": "https://github.com/org/good/pull/2",
+        },
+        {
+            "node_id": "PR_missing", "user_login": "alice", "pr_metadata_verified": "true",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "pull_request_url": "https://api.github.com/repos/org/gone/pulls/1",
+        },
+    ])
+    payload = _not_found_payload([
+        {"id": "PR_good", "author": {"login": "alice"}}, None,
+    ], 1)
+    denied = _make_response(status_code=404)
+    denied.url = df.iloc[1]["pull_request_url"]
+    with (
+        mock.patch("github_contributions.api.graphql_request", return_value=payload),
+        mock.patch("github_contributions.api.requests.get", return_value=denied),
+    ):
+        result = api.enrich_pull_requests_agent_signals(df, {})
+    assert list(result["pr_metadata_verified"]) == ["true", "unavailable"]
+    assert list(result["agent_enriched_updated_at"]) == ["2026-02-01T00:00:00Z", ""]
 
 
 @pytest.mark.parametrize("url, response_id", [

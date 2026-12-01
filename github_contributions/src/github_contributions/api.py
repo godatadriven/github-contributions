@@ -1106,7 +1106,20 @@ def _rest_pull_request_node(
     return node
 
 
-def _resolve_ip_restricted_nodes(
+def _pull_request_context(prs_df: pd.DataFrame, index: Any, node_id: str) -> str:
+    row = prs_df.loc[index]
+    html_url = row.get("html_url")
+    api_url = row.get("pull_request_url")
+    login = row.get("user_login")
+    url = next(
+        (value for value in (html_url, api_url) if isinstance(value, str) and value),
+        "unknown URL",
+    )
+    author = login if isinstance(login, str) and login else "unknown author"
+    return f"{url!r} (node {node_id!r}, stored author {author!r})"
+
+
+def _resolve_pr_nodes(
     payload: dict[str, Any],
     ids: list[str],
     prs_df: pd.DataFrame,
@@ -1116,44 +1129,60 @@ def _resolve_ip_restricted_nodes(
     max_wait_seconds: Optional[float],
     blocked_organizations: set[str],
     include_commits: bool = False,
-) -> tuple[list[Any], set[int]]:
-    """Replace only IP-allow-list GraphQL failures with authenticated REST results."""
+) -> tuple[list[Any], set[int], set[int]]:
+    """Resolve inaccessible GraphQL nodes through authenticated REST."""
     nodes = (payload.get("data") or {}).get("nodes")
     if not isinstance(nodes, list) or len(nodes) != len(ids):
         raise RuntimeError("Pull request metadata lookup returned incomplete results")
     blocked: set[int] = set()
+    not_found: set[int] = set()
     for error in payload.get("errors") or []:
         path = error.get("path") if isinstance(error, dict) else None
         extensions = error.get("extensions") if isinstance(error, dict) else None
+        position = (
+            path[1]
+            if isinstance(path, list) and len(path) >= 2 and path[0] == "nodes"
+            and isinstance(path[1], int) and not isinstance(path[1], bool)
+            and 0 <= path[1] < len(ids)
+            else None
+        )
         if (
-            not isinstance(error, dict)
-            or error.get("type") != "FORBIDDEN"
-            or not isinstance(extensions, dict)
-            or extensions.get("ip_allow_list_failure") is not True
-            or not isinstance(path, list)
-            or len(path) < 2
-            or path[0] != "nodes"
-            or not isinstance(path[1], int)
-            or isinstance(path[1], bool)
-            or not 0 <= path[1] < len(ids)
+            position is not None and error.get("type") == "FORBIDDEN"
+            and isinstance(extensions, dict)
+            and extensions.get("ip_allow_list_failure") is True
         ):
-            raise RuntimeError(f"Pull request metadata lookup failed: {error}")
-        blocked.add(path[1])
+            blocked.add(position)
+        elif (
+            position is not None and len(path) == 2 and error.get("type") == "NOT_FOUND"
+            and nodes[position] is None
+        ):
+            not_found.add(position)
+        else:
+            context = (
+                f" for {_pull_request_context(prs_df, indices[position], ids[position])}"
+                if position is not None else ""
+            )
+            raise RuntimeError(f"Pull request metadata lookup failed{context}: {error}")
+    if blocked & not_found:
+        raise RuntimeError("Pull request metadata lookup returned contradictory node errors")
     resolved = list(nodes)
     deferred: set[int] = set()
+    unavailable: set[int] = set()
     logger = logging.getLogger(__name__)
-    for position in sorted(blocked):
+    for position in sorted(blocked | not_found):
+        context = _pull_request_context(prs_df, indices[position], ids[position])
         if "pull_request_url" not in prs_df.columns:
-            raise ValueError("IP-restricted pull request is missing its REST URL")
+            raise ValueError(f"Pull request is missing its REST URL: {context}")
         url = prs_df.at[indices[position], "pull_request_url"]
         owner = _pull_request_owner(url)
-        if owner in blocked_organizations:
+        if position in blocked and owner in blocked_organizations:
             resolved[position] = None
             deferred.add(position)
             continue
         logger.warning(
-            "GraphQL is IP-restricted for PR node %s; trying authenticated REST.",
-            ids[position],
+            "GraphQL %s for PR %s; trying authenticated REST.",
+            "is IP-restricted" if position in blocked else "returned NOT_FOUND",
+            context,
         )
         try:
             resolved[position] = _rest_pull_request_node(
@@ -1165,17 +1194,29 @@ def _resolve_ip_restricted_nodes(
                 include_commits,
             )
         except requests.HTTPError as exc:
-            if exc.response is None or exc.response.status_code != 403:
+            response = exc.response
+            pr_request = response is not None and (
+                not include_commits or response.url == url
+            )
+            if position in not_found and pr_request and response.status_code == 404:
+                logger.warning(
+                    "REST also returned 404 for PR %s; excluding it until it can be verified.",
+                    context,
+                )
+                resolved[position] = None
+                unavailable.add(position)
+                continue
+            if position not in blocked or response is None or response.status_code != 403:
                 raise
-            if owner is not None and (not include_commits or exc.response.url == url):
+            if owner is not None and pr_request:
                 blocked_organizations.add(owner)
             logger.warning(
-                "REST also denied access to IP-restricted PR node %s; deferring it for retry.",
-                ids[position],
+                "REST also denied access to IP-restricted PR %s; deferring it for retry.",
+                context,
             )
             resolved[position] = None
             deferred.add(position)
-    return resolved, deferred
+    return resolved, deferred, unavailable
 
 
 def verify_pull_request_metadata(
@@ -1235,20 +1276,27 @@ def verify_pull_request_metadata(
             max_wait_seconds=max_wait_seconds,
         )
         data = payload.get("data") or {}
-        nodes, deferred = _resolve_ip_restricted_nodes(
+        nodes, deferred, unavailable = _resolve_pr_nodes(
             payload, ids, result, batch, headers, deadline, max_wait_seconds,
             blocked_organizations,
         )
         for position, (index, node_id, node) in enumerate(zip(batch, ids, nodes)):
+            if position in unavailable:
+                result.at[index, "pr_metadata_verified"] = "unavailable"
+                continue
             if position in deferred:
                 continue
             if not isinstance(node, dict) or node.get("id") != node_id:
-                raise RuntimeError(f"Pull request metadata unavailable for node {node_id}")
+                raise RuntimeError(
+                    f"Pull request metadata unavailable for {_pull_request_context(result, index, node_id)}"
+                )
             author = node.get("author") or {}
             login = author.get("login")
             created_at = node.get("createdAt")
             if not isinstance(login, str) or not login or not isinstance(created_at, str) or not created_at:
-                raise RuntimeError(f"Pull request author or creation date unavailable for node {node_id}")
+                raise RuntimeError(
+                    f"Pull request author or creation date unavailable for {_pull_request_context(result, index, node_id)}"
+                )
             result.at[index, "pr_author_login"] = login
             result.at[index, "created_at"] = created_at
             current_login = result.at[index, "user_login"]
@@ -1305,7 +1353,7 @@ def verify_pull_request_metadata(
     candidates = search_authors if search_authors is not None else sorted(authors)
     for index in indices:
         status = result.at[index, "pr_metadata_verified"]
-        if status in ("true", "retry"):
+        if status in ("true", "retry", "unavailable"):
             continue
         url = result.at[index, "pull_request_url"] if "pull_request_url" in result.columns else None
         if _pull_request_owner(url) not in blocked_organizations:
@@ -1555,7 +1603,7 @@ def enrich_pull_requests_agent_signals(
 
         data = payload.get("data") or {}
         try:
-            nodes, _ = _resolve_ip_restricted_nodes(
+            nodes, _, unavailable = _resolve_pr_nodes(
                 payload,
                 batch_node_ids,
                 prs_df,
@@ -1574,6 +1622,9 @@ def enrich_pull_requests_agent_signals(
                 total_candidates,
             )
             break
+        if "pr_metadata_verified" in prs_df.columns:
+            for position in unavailable:
+                prs_df.at[batch_indices[position], "pr_metadata_verified"] = "unavailable"
         nodes_by_id = {
             node["id"]: node
             for node in nodes
@@ -1583,7 +1634,10 @@ def enrich_pull_requests_agent_signals(
         for idx, node_id in zip(batch_indices, batch_node_ids):
             node = nodes_by_id.get(node_id)
             if node is None:
-                logger.warning("Agent enrichment unavailable for PR node %s; will retry.", node_id)
+                logger.warning(
+                    "Agent enrichment unavailable for PR %s; will retry.",
+                    _pull_request_context(prs_df, idx, node_id),
+                )
                 continue
             pr_author = (node.get("author") or {}).get("login") or ""
             if pr_author:
