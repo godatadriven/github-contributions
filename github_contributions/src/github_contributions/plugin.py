@@ -258,24 +258,66 @@ class Plugin(BasePlugin):
         prs_df = self._duckdb_src_pull_requests_df
         repos_df = self._duckdb_src_repositories_df
         known_repos = set(repos_df["full_name"].dropna().tolist())
+        known_pr_updates: dict[Any, str] = {}
+        if not prs_df.empty and "id" in prs_df.columns and "updated_at" in prs_df.columns:
+            known_pr_updates = dict(
+                zip(prs_df["id"].tolist(), prs_df["updated_at"].astype(str).tolist())
+            )
         ordered_authors = github_api.sort_authors(
             authors, self._duckdb_known_author_updates
         )
+        batches = github_api.group_authors_into_batches(
+            ordered_authors, self._duckdb_known_author_updates
+        )
         completed_authors = 0
 
-        for author in ordered_authors:
-            last_update = self._duckdb_known_author_updates.get(author.lower())
-            author_counter = 0
+        for batch_authors, last_update in batches:
+            batch_counter = 0
+            batch_label = (
+                f"Handle '{batch_authors[0]}'"
+                if len(batch_authors) == 1
+                else f"Batch {batch_authors}"
+            )
             try:
-                for page_df in github_api.iter_author_pull_requests(
-                    author=author,
-                    headers=self.headers,
-                    last_update=last_update,
-                    deadline=self._deadline,
-                    max_wait_seconds=self._max_wait_seconds,
-                ):
+                if len(batch_authors) == 1:
+                    page_iter = github_api.iter_author_pull_requests(
+                        author=batch_authors[0],
+                        headers=self.headers,
+                        last_update=last_update,
+                        deadline=self._deadline,
+                        max_wait_seconds=self._max_wait_seconds,
+                    )
+                else:
+                    page_iter = github_api.iter_authors_pull_requests(
+                        authors=batch_authors,
+                        headers=self.headers,
+                        last_update=last_update,
+                        known_pr_updates=known_pr_updates,
+                        deadline=self._deadline,
+                        max_wait_seconds=self._max_wait_seconds,
+                    )
+
+                for page_df in page_iter:
                     if page_df is None or page_df.empty:
                         continue
+                    if (
+                        known_pr_updates
+                        and "id" in page_df.columns
+                        and "updated_at" in page_df.columns
+                    ):
+                        mask = [
+                            not (
+                                pr_id in known_pr_updates
+                                and known_pr_updates[pr_id] == str(updated_at)
+                            )
+                            for pr_id, updated_at in zip(
+                                page_df["id"].tolist(),
+                                page_df["updated_at"].tolist(),
+                            )
+                        ]
+                        page_df = page_df.loc[mask]
+                        if page_df.empty:
+                            continue
                     page_repos = extract_repositories_from_pull_requests(page_df)
                     missing_repos = sorted(
                         repo
@@ -296,21 +338,27 @@ class Plugin(BasePlugin):
                                 repo_df["full_name"].dropna().tolist()
                             )
                     prs_df = github_api._prep_and_concat_dfs(prs_df, page_df)
-                    author_counter += len(page_df)
-                completed_authors += 1
+                    if "id" in page_df.columns and "updated_at" in page_df.columns:
+                        for pr_id, updated_at in zip(
+                            page_df["id"].tolist(),
+                            page_df["updated_at"].tolist(),
+                        ):
+                            known_pr_updates[pr_id] = str(updated_at)
+                    batch_counter += len(page_df)
+                completed_authors += len(batch_authors)
                 self.logger.info(
-                    f"Handle '{author}' - Fetched {author_counter} new pull requests {'since ' + last_update if last_update else ''}"
+                    f"{batch_label} - Fetched {batch_counter} new pull requests {'since ' + last_update if last_update else ''}"
                 )
             except github_api.RateLimitBudgetExceeded as exc:
                 self._stopped_early = True
                 remaining_authors = len(ordered_authors) - completed_authors
                 self.logger.warning(
-                    "Stopping early (%s). Saved data for %d/%d authors (%d PRs from in-progress '%s'); %d author(s) deferred to next run.",
+                    "Stopping early (%s). Saved data for %d/%d authors (%d PRs from in-progress %s); %d author(s) deferred to next run.",
                     exc,
                     completed_authors,
                     len(ordered_authors),
-                    author_counter,
-                    author,
+                    batch_counter,
+                    batch_label,
                     remaining_authors,
                 )
                 break

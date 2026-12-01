@@ -591,5 +591,265 @@ def test_plugin_backfills_missing_agent_columns_on_existing_duckdb():
     assert plugin._duckdb_src_pull_requests_df["agent_enriched_updated_at"].iloc[0] == ""
 
 
+def test_group_authors_into_batches_respects_unfetched_span_size_and_query_length():
+    updates = {
+        "old1": "2024-01-01T00:00:00Z",
+        "old2": "2024-01-20T00:00:00Z",
+        "recent1": "2026-09-15T07:23:16Z",
+        "recent2": "2026-09-15T20:59:31Z",
+        "recent3": "2026-09-17T13:56:43Z",
+        "recent4": "2026-09-20T07:31:51Z",
+    }
+    ordered = api.sort_authors({"new_user", *updates.keys()}, updates)
+
+    batches = api.group_authors_into_batches(
+        ordered,
+        updates,
+        max_batch_size=3,
+        max_watermark_span_days=90,
+        max_query_length=240,
+    )
+
+    assert batches == [
+        (["new_user"], None),
+        (["old1", "old2"], "2024-01-01T00:00:00Z"),
+        (["recent1", "recent2", "recent3"], "2026-09-15T07:23:16Z"),
+        (["recent4"], "2026-09-20T07:31:51Z"),
+    ]
+
+    # Query length cap splits batches even when size and span allow more
+    # 2 authors -> 76 chars (<= 80); 3 authors -> 91 chars (> 80)
+    short_batches = api.group_authors_into_batches(
+        ["recent1", "recent2", "recent3"],
+        updates,
+        max_batch_size=10,
+        max_watermark_span_days=90,
+        max_query_length=80,
+    )
+    assert len(short_batches) == 2
+    assert short_batches[0] == (["recent1", "recent2"], "2026-09-15T07:23:16Z")
+    assert short_batches[1] == (["recent3"], "2026-09-17T13:56:43Z")
+
+
+def test_iter_authors_pull_requests_skips_unchanged_known_prs_and_keeps_updated():
+    requested_urls: list[str] = []
+
+    def fake_get(url, **kwargs):
+        requested_urls.append(url)
+        return _make_response(
+            json_data={
+                "total_count": 3,
+                "items": [
+                    {
+                        "id": 1,
+                        "updated_at": "2026-09-15T07:23:16Z",
+                        "user": {"login": "alice"},
+                    },
+                    {
+                        "id": 2,
+                        "updated_at": "2026-09-16T10:00:00Z",
+                        "user": {"login": "bob"},
+                    },
+                    {
+                        "id": 3,
+                        "updated_at": "2026-09-17T12:00:00Z",
+                        "user": {"login": "alice"},
+                    },
+                ],
+            }
+        )
+
+    known_pr_updates = {
+        1: "2026-09-15T07:23:16Z",  # unchanged -> skipped
+        2: "2026-09-15T20:59:31Z",  # updated -> kept
+    }
+
+    with mock.patch("github_contributions.api.requests.get", side_effect=fake_get):
+        pages = list(
+            api.iter_authors_pull_requests(
+                authors=["alice", "bob"],
+                headers={},
+                last_update="2026-09-15T07:23:16Z",
+                known_pr_updates=known_pr_updates,
+            )
+        )
+
+    assert len(requested_urls) == 1
+    assert "q=is:public+is:pr+author:alice+author:bob+updated:>=2026-09-15T07:23:16Z" in requested_urls[0]
+    assert len(pages) == 1
+    assert list(pages[0]["id"]) == [2, 3]
+
+
+def test_iter_authors_pull_requests_attributes_copilot_prs_in_batch():
+    requested_urls: list[str] = []
+
+    def fake_get(url, **kwargs):
+        requested_urls.append(url)
+        if "author:alice+author:bob" in url:
+            return _make_response(
+                json_data={
+                    "total_count": 2,
+                    "items": [
+                        {
+                            "id": 200,
+                            "updated_at": "2026-09-16T01:00:00Z",
+                            "user": {"login": "Copilot", "type": "Bot"},
+                            "assignees": [{"login": "alice"}],
+                        },
+                        {
+                            "id": 201,
+                            "updated_at": "2026-09-16T02:00:00Z",
+                            "user": {"login": "Copilot", "type": "Bot"},
+                            "assignees": [],
+                        },
+                    ],
+                }
+            )
+        if "author:alice+updated:2026-09-16T02:00:00Z" in url:
+            return _make_response(json_data={"total_count": 0, "items": []})
+        if "author:bob+updated:2026-09-16T02:00:00Z" in url:
+            return _make_response(
+                json_data={
+                    "total_count": 1,
+                    "items": [{"id": 201, "updated_at": "2026-09-16T02:00:00Z"}],
+                }
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    with mock.patch("github_contributions.api.requests.get", side_effect=fake_get):
+        pages = list(
+            api.iter_authors_pull_requests(
+                authors=["alice", "bob"],
+                headers={},
+                last_update="2026-09-15T00:00:00Z",
+            )
+        )
+
+    df = pd.concat(pages, ignore_index=True)
+    assert df.loc[df["id"] == 200, "user.login"].iloc[0] == "alice"
+    assert df.loc[df["id"] == 201, "user.login"].iloc[0] == "bob"
+    assert list(df["agent_tools"]) == ["Copilot", "Copilot"]
+    assert list(df["agent_signals"]) == ["copilot_author", "copilot_author"]
+
+
+def test_iter_authors_pull_requests_falls_back_to_single_author_on_batch_422():
+    def fake_get(url, **kwargs):
+        if "author:bad1+author:good1" in url:
+            return _make_response(status_code=422, json_data={"message": "Validation Failed"})
+        if "author:bad1" in url:
+            return _make_response(status_code=422, json_data={"message": "Validation Failed"})
+        if "author:good1" in url:
+            return _make_response(
+                json_data={
+                    "total_count": 1,
+                    "items": [
+                        {
+                            "id": 300,
+                            "updated_at": "2026-09-16T00:00:00Z",
+                            "user": {"login": "good1"},
+                        }
+                    ],
+                }
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    with mock.patch("github_contributions.api.requests.get", side_effect=fake_get):
+        pages = list(
+            api.iter_authors_pull_requests(
+                authors=["bad1", "good1"],
+                headers={},
+                last_update="2026-09-15T00:00:00Z",
+            )
+        )
+
+    assert len(pages) == 1
+    assert list(pages[0]["id"]) == [300]
+
+
+def test_plugin_batches_nearby_watermark_authors_and_skips_known_prs():
+    Plugin = _import_plugin_class()
+    plugin = Plugin()
+    plugin.initialize({"fetch_timeout_seconds": 300})
+    plugin._duckdb_src_pull_requests_df = pd.DataFrame(
+        [
+            {
+                **{col: "" for col in DEFAULT_PR_COLUMNS},
+                "id": 1,
+                "html_url": "https://github.com/org/repo-a/pull/1",
+                "user_login": "alice",
+                "updated_at": "2026-09-15T07:23:16Z",
+            },
+            {
+                **{col: "" for col in DEFAULT_PR_COLUMNS},
+                "id": 2,
+                "html_url": "https://github.com/org/repo-b/pull/2",
+                "user_login": "bob",
+                "updated_at": "2026-09-15T20:59:31Z",
+            },
+        ]
+    )
+    plugin._duckdb_src_repositories_df = pd.DataFrame(
+        [
+            {**{col: "" for col in DEFAULT_REPO_COLUMNS}, "full_name": "org/repo-a"},
+            {**{col: "" for col in DEFAULT_REPO_COLUMNS}, "full_name": "org/repo-b"},
+        ]
+    )
+    plugin._duckdb_known_author_updates = {
+        "alice": "2026-09-15T07:23:16Z",
+        "bob": "2026-09-15T20:59:31Z",
+    }
+
+    requested_urls: list[str] = []
+
+    def fake_get(url, **kwargs):
+        requested_urls.append(url)
+        return _make_response(
+            json_data={
+                "total_count": 3,
+                "items": [
+                    {
+                        "id": 1,
+                        "html_url": "https://github.com/org/repo-a/pull/1",
+                        "user": {"login": "alice"},
+                        "updated_at": "2026-09-15T07:23:16Z",
+                    },
+                    {
+                        "id": 2,
+                        "html_url": "https://github.com/org/repo-b/pull/2",
+                        "user": {"login": "bob"},
+                        "updated_at": "2026-09-15T20:59:31Z",
+                    },
+                    {
+                        "id": 3,
+                        "html_url": "https://github.com/org/repo-c/pull/3",
+                        "user": {"login": "bob"},
+                        "updated_at": "2026-09-18T10:00:00Z",
+                    },
+                ],
+            }
+        )
+
+    def fake_fetch_repo(repository, headers, deadline=None, max_wait_seconds=None):
+        return pd.DataFrame([{"id": 999, "full_name": repository}])
+
+    with (
+        mock.patch("github_contributions.api.requests.get", side_effect=fake_get),
+        mock.patch("github_contributions.api.fetch_single_repository", side_effect=fake_fetch_repo) as mock_repo,
+    ):
+        prs_df = plugin._pull_requests_to_df({"alice", "bob"})
+
+    # Single batched search call for both authors
+    assert len(requested_urls) == 1
+    assert "author:alice+author:bob+updated:>=2026-09-15T07:23:16Z" in requested_urls[0]
+    # Only the genuinely new repo was fetched
+    mock_repo.assert_called_once_with(
+        repository="org/repo-c",
+        headers=plugin.headers,
+        deadline=plugin._deadline,
+        max_wait_seconds=plugin._max_wait_seconds,
+    )
+    assert list(prs_df["id"]) == [1, 2, 3]
+
+
 
 

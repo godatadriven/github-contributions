@@ -334,28 +334,180 @@ def sort_authors(
     )
 
 
-def iter_author_pull_requests(
-    author: str,
+SEARCH_MAX_QUERY_LENGTH = 240
+SEARCH_MAX_BATCH_SIZE = 10
+SEARCH_MAX_WATERMARK_SPAN_DAYS = 90
+
+
+def _parse_iso_timestamp(value: str) -> Optional[datetime]:
+    """Parse an ISO-8601 UTC timestamp string (e.g. '2026-09-15T07:23:16Z')."""
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _build_search_query(authors: list[str], cursor: Optional[str] = None) -> str:
+    """Build a GitHub `/search/issues` `q` parameter for one or more authors."""
+    author_clauses = "+".join(f"author:{author}" for author in authors)
+    query = f"is:public+is:pr+{author_clauses}"
+    if cursor:
+        query += f"+updated:>={cursor}"
+    return query
+
+
+def group_authors_into_batches(
+    ordered_authors: list[str],
+    author_updates: dict[str, str],
+    max_query_length: int = SEARCH_MAX_QUERY_LENGTH,
+    max_batch_size: int = SEARCH_MAX_BATCH_SIZE,
+    max_watermark_span_days: int = SEARCH_MAX_WATERMARK_SPAN_DAYS,
+) -> list[tuple[list[str], Optional[str]]]:
+    """Group authors with nearby watermarks into multi-author search batches.
+
+    Unfetched authors (no watermark yet) stay in single-author batches so initial
+    backfills do not pull extra pages for other handles. Authors with watermarks
+    are grouped while staying within ``max_batch_size``, ``max_watermark_span_days``,
+    and GitHub's 256-character search query length limit.
+    """
+    batches: list[tuple[list[str], Optional[str]]] = []
+    current_authors: list[str] = []
+    current_min_update: Optional[str] = None
+    current_min_dt: Optional[datetime] = None
+
+    def _flush() -> None:
+        nonlocal current_authors, current_min_update, current_min_dt
+        if current_authors:
+            batches.append((current_authors, current_min_update))
+            current_authors = []
+            current_min_update = None
+            current_min_dt = None
+
+    for author in ordered_authors:
+        last_update = author_updates.get(author.lower())
+        if not last_update:
+            _flush()
+            batches.append(([author], None))
+            continue
+
+        dt = _parse_iso_timestamp(last_update)
+        if dt is None:
+            _flush()
+            batches.append(([author], last_update))
+            continue
+
+        if not current_authors:
+            current_authors = [author]
+            current_min_update = last_update
+            current_min_dt = dt
+            continue
+
+        assert current_min_dt is not None
+        span_days = abs((dt - current_min_dt).total_seconds()) / 86400.0
+        candidate = [*current_authors, author]
+        query_len = len(_build_search_query(candidate, current_min_update))
+
+        if (
+            len(candidate) <= max_batch_size
+            and span_days <= max_watermark_span_days
+            and query_len <= max_query_length
+        ):
+            current_authors = candidate
+        else:
+            _flush()
+            current_authors = [author]
+            current_min_update = last_update
+            current_min_dt = dt
+
+    _flush()
+    return batches
+
+
+def _resolve_copilot_author_for_batch(
+    item: dict[str, Any],
+    authors: list[str],
+    headers: dict[str, str],
+    deadline: Optional[float] = None,
+    max_wait_seconds: Optional[float] = None,
+) -> Optional[str]:
+    """Identify which author in a multi-author batch triggered a Copilot PR."""
+    if len(authors) == 1:
+        return authors[0]
+
+    batch_by_lower = {author.lower(): author for author in authors}
+
+    # Check assignee/assignees first to avoid any extra API requests.
+    candidate_logins: list[str] = []
+    assignee = item.get("assignee")
+    if isinstance(assignee, dict) and assignee.get("login"):
+        candidate_logins.append(assignee["login"])
+    for entry in item.get("assignees") or []:
+        if isinstance(entry, dict) and entry.get("login"):
+            candidate_logins.append(entry["login"])
+
+    matched = {
+        batch_by_lower[login.lower()]
+        for login in candidate_logins
+        if login.lower() in batch_by_lower
+    }
+    if len(matched) == 1:
+        return next(iter(matched))
+
+    # Fall back to a narrow per-author lookup on the exact PR updated_at timestamp.
+    item_id = item.get("id")
+    updated_at = item.get("updated_at")
+    if item_id is None or not updated_at:
+        return None
+
+    for candidate in authors:
+        query = f"is:public+is:pr+author:{candidate}+updated:{updated_at}"
+        url = f"{GITHUB_API_BASE_URL}/search/issues?per_page=100&q={query}"
+        try:
+            for response in paginate(
+                url,
+                headers=headers,
+                deadline=deadline,
+                max_wait_seconds=max_wait_seconds,
+            ):
+                items = response.json().get("items") or []
+                if any(entry.get("id") == item_id for entry in items):
+                    return candidate
+                break
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 422:
+                continue
+            raise
+    return None
+
+
+def iter_authors_pull_requests(
+    authors: list[str],
     headers: dict[str, str],
     last_update: Optional[str] = None,
+    known_pr_updates: Optional[dict[Any, str]] = None,
     per_page: int = 100,
     deadline: Optional[float] = None,
     max_wait_seconds: Optional[float] = None,
 ) -> Iterator[pd.DataFrame]:
-    """Yield pages of public pull requests for a single author, oldest to newest.
+    """Yield pages of public pull requests for one or more authors, oldest to newest.
 
-    Uses ``sort=updated&order=asc`` and advances an ``updated:>={cursor}`` window
-    whenever a search query hits GitHub's 1,000-result cap so authors with more
-    than 1,000 PRs are fetched completely and partial runs can resume without gaps.
+    Uses ``sort=updated&order=asc`` with repeated ``author:`` qualifiers (implicit OR
+    in GitHub Search) and advances an ``updated:>={cursor}`` window whenever a query
+    hits GitHub's 1,000-result cap. Skips PRs already present in ``known_pr_updates``
+    at the same ``updated_at`` timestamp.
     """
+    if not authors:
+        return
+
     logger = logging.getLogger(__name__)
     cursor = last_update
     seen_ids: set[Any] = set()
+    label = authors[0] if len(authors) == 1 else f"batch({len(authors)} handles)"
 
     while True:
-        query = f"is:public+is:pr+author:{author}"
-        if cursor:
-            query += f"+updated:>={cursor}"
+        query = _build_search_query(authors, cursor)
         url = (
             f"{GITHUB_API_BASE_URL}/search/issues"
             f"?sort=updated&order=asc&per_page={per_page}&q={query}"
@@ -383,12 +535,21 @@ def iter_author_pull_requests(
                     items[-1].get("updated_at") or last_item_updated_at
                 )
 
-                new_items = [
-                    item for item in items if item.get("id") not in seen_ids
-                ]
-                for item in new_items:
-                    if "id" in item:
-                        seen_ids.add(item["id"])
+                new_items: list[dict[str, Any]] = []
+                for item in items:
+                    item_id = item.get("id")
+                    if item_id in seen_ids:
+                        continue
+                    if item_id is not None:
+                        seen_ids.add(item_id)
+                        if (
+                            known_pr_updates is not None
+                            and item_id in known_pr_updates
+                            and str(known_pr_updates[item_id])
+                            == str(item.get("updated_at") or "")
+                        ):
+                            continue
+
                     # GitHub's author:<handle> search includes Copilot Coding Agent PRs
                     # where user.login is "Copilot"; attribute those to the triggering
                     # author so they pass author validation and join to orgs.
@@ -397,18 +558,44 @@ def iter_author_pull_requests(
                         isinstance(user, dict)
                         and (user.get("login") or "").lower() == "copilot"
                     ):
-                        item["pr_author_login"] = user.get("login")
-                        user["login"] = author
-                        item["agent_tools"] = "Copilot"
-                        item["agent_signals"] = "copilot_author"
+                        resolved_author = _resolve_copilot_author_for_batch(
+                            item=item,
+                            authors=authors,
+                            headers=headers,
+                            deadline=deadline,
+                            max_wait_seconds=max_wait_seconds,
+                        )
+                        if resolved_author:
+                            item["pr_author_login"] = user.get("login")
+                            user["login"] = resolved_author
+                            item["agent_tools"] = "Copilot"
+                            item["agent_signals"] = "copilot_author"
+
+                    new_items.append(item)
 
                 if new_items:
                     yield pd.json_normalize(new_items)
         except requests.HTTPError as exc:
             if exc.response is not None and exc.response.status_code == 422:
+                if len(authors) > 1:
+                    logger.warning(
+                        "Batch %s hit HTTP 422; falling back to individual handle queries.",
+                        authors,
+                    )
+                    for single_author in authors:
+                        yield from iter_author_pull_requests(
+                            author=single_author,
+                            headers=headers,
+                            last_update=last_update,
+                            known_pr_updates=known_pr_updates,
+                            per_page=per_page,
+                            deadline=deadline,
+                            max_wait_seconds=max_wait_seconds,
+                        )
+                    return
                 logger.warning(
                     "Handle '%s' - Skipping unsearchable GitHub handle (HTTP 422).",
-                    author,
+                    authors[0],
                 )
                 return
             raise
@@ -423,7 +610,7 @@ def iter_author_pull_requests(
         if last_item_updated_at == cursor:
             logger.warning(
                 "Handle '%s' - Stopping search window pagination because cursor '%s' did not advance (%d/%d results).",
-                author,
+                label,
                 cursor,
                 window_count,
                 total_count,
@@ -431,6 +618,27 @@ def iter_author_pull_requests(
             break
 
         cursor = last_item_updated_at
+
+
+def iter_author_pull_requests(
+    author: str,
+    headers: dict[str, str],
+    last_update: Optional[str] = None,
+    known_pr_updates: Optional[dict[Any, str]] = None,
+    per_page: int = 100,
+    deadline: Optional[float] = None,
+    max_wait_seconds: Optional[float] = None,
+) -> Iterator[pd.DataFrame]:
+    """Yield pages of public pull requests for a single author, oldest to newest."""
+    yield from iter_authors_pull_requests(
+        authors=[author],
+        headers=headers,
+        last_update=last_update,
+        known_pr_updates=known_pr_updates,
+        per_page=per_page,
+        deadline=deadline,
+        max_wait_seconds=max_wait_seconds,
+    )
 
 
 def fetch_author_pull_requests(
