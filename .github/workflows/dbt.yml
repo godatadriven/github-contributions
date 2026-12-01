@@ -10,11 +10,14 @@ env:
   DUCKDB_PATH: github_contributions.duckdb
   PYTHON_VERSION: '3.12'
   REINGEST_ALL: false # set to true to mimic a --full-refresh
+  # Stop fetching before the 6-hour GitHub-hosted runner timeout so dbt build
+  # can finish and upload all data collected so far.
+  GITHUB_FETCH_TIMEOUT_SECONDS: '18000'
 
 jobs:
   dbt:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10080
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v6
 
@@ -39,6 +42,8 @@ jobs:
         continue-on-error: true
 
       - name: dbt build
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: dbt build --fail-fast
 
       - name: Upload duckdb for Debugging
