@@ -594,7 +594,8 @@ def test_plugin_backfills_missing_agent_columns_on_existing_duckdb():
 def test_group_authors_into_batches_respects_unfetched_span_size_and_query_length():
     updates = {
         "old1": "2024-01-01T00:00:00Z",
-        "old2": "2024-01-20T00:00:00Z",
+        "old2": "2024-01-05T00:00:00Z",
+        "old3": "2024-01-20T00:00:00Z",
         "recent1": "2026-09-15T07:23:16Z",
         "recent2": "2026-09-15T20:59:31Z",
         "recent3": "2026-09-17T13:56:43Z",
@@ -606,13 +607,14 @@ def test_group_authors_into_batches_respects_unfetched_span_size_and_query_lengt
         ordered,
         updates,
         max_batch_size=3,
-        max_watermark_span_days=90,
+        max_watermark_span_days=7,
         max_query_length=240,
     )
 
     assert batches == [
         (["new_user"], None),
         (["old1", "old2"], "2024-01-01T00:00:00Z"),
+        (["old3"], "2024-01-20T00:00:00Z"),
         (["recent1", "recent2", "recent3"], "2026-09-15T07:23:16Z"),
         (["recent4"], "2026-09-20T07:31:51Z"),
     ]
@@ -623,7 +625,7 @@ def test_group_authors_into_batches_respects_unfetched_span_size_and_query_lengt
         ["recent1", "recent2", "recent3"],
         updates,
         max_batch_size=10,
-        max_watermark_span_days=90,
+        max_watermark_span_days=7,
         max_query_length=80,
     )
     assert len(short_batches) == 2

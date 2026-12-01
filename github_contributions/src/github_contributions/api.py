@@ -336,7 +336,7 @@ def sort_authors(
 
 SEARCH_MAX_QUERY_LENGTH = 240
 SEARCH_MAX_BATCH_SIZE = 10
-SEARCH_MAX_WATERMARK_SPAN_DAYS = 90
+SEARCH_MAX_WATERMARK_SPAN_DAYS = 7
 
 
 def _parse_iso_timestamp(value: str) -> Optional[datetime]:
