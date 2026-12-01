@@ -1,9 +1,8 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import logging
 import re
 import time
 from typing import Any, Iterator, Optional
-from urllib.parse import urlencode
 import pandas as pd
 import requests
 from requests.models import Response
@@ -447,9 +446,6 @@ def group_authors_into_batches(
 def _resolve_copilot_author_for_batch(
     item: dict[str, Any],
     authors: list[str],
-    headers: dict[str, str],
-    deadline: Optional[float] = None,
-    max_wait_seconds: Optional[float] = None,
 ) -> Optional[str]:
     """Identify which author in a multi-author batch triggered a Copilot PR."""
     if len(authors) == 1:
@@ -474,30 +470,6 @@ def _resolve_copilot_author_for_batch(
     if len(matched) == 1:
         return next(iter(matched))
 
-    # Fall back to a narrow per-author lookup on the exact PR updated_at timestamp.
-    item_id = item.get("id")
-    updated_at = item.get("updated_at")
-    if item_id is None or not updated_at:
-        return None
-
-    for candidate in authors:
-        query = f"is:public+is:pr+author:{candidate}+updated:{updated_at}"
-        url = f"{GITHUB_API_BASE_URL}/search/issues?per_page=100&q={query}"
-        try:
-            for response in paginate(
-                url,
-                headers=headers,
-                deadline=deadline,
-                max_wait_seconds=max_wait_seconds,
-            ):
-                items = response.json().get("items") or []
-                if any(entry.get("id") == item_id for entry in items):
-                    return candidate
-                break
-        except requests.HTTPError as exc:
-            if exc.response is not None and exc.response.status_code == 422:
-                continue
-            raise
     return None
 
 
@@ -569,9 +541,7 @@ def iter_authors_pull_requests(
                         ):
                             continue
 
-                    # GitHub's author:<handle> search includes Copilot Coding Agent PRs
-                    # where user.login is "Copilot"; attribute those to the triggering
-                    # author so they pass author validation and join to orgs.
+                    # Preserve the bot author while attributing unambiguous matches.
                     user = item.get("user")
                     if (
                         isinstance(user, dict)
@@ -580,15 +550,12 @@ def iter_authors_pull_requests(
                         resolved_author = _resolve_copilot_author_for_batch(
                             item=item,
                             authors=authors,
-                            headers=headers,
-                            deadline=deadline,
-                            max_wait_seconds=max_wait_seconds,
                         )
+                        item["pr_author_login"] = user.get("login")
+                        item["agent_tools"] = "Copilot"
+                        item["agent_signals"] = "copilot_author"
                         if resolved_author:
-                            item["pr_author_login"] = user.get("login")
                             user["login"] = resolved_author
-                            item["agent_tools"] = "Copilot"
-                            item["agent_signals"] = "copilot_author"
 
                     new_items.append(item)
 
@@ -943,102 +910,6 @@ def _pull_request_owner(url: Any) -> Optional[str]:
     return target[0].lower() if target else None
 
 
-def _search_pull_request_author(
-    url: Any,
-    item_id: Any,
-    authors: list[str],
-    headers: dict[str, str],
-    deadline: Optional[float],
-    max_wait_seconds: Optional[float],
-    matching_group_known: bool = False,
-) -> Optional[str]:
-    """Find the tracked author whose search matches this exact PR."""
-    target = _pull_request_search_target(url)
-    if target is None or pd.isna(item_id) or item_id == "":
-        raise ValueError("Cannot attribute a search-only pull request without its URL and ID")
-    owner, repo, _ = target
-    def matches(candidates: list[str]) -> bool:
-        clauses = " ".join(f"author:{author}" for author in candidates)
-        base_query = f"is:public is:pr repo:{owner}/{repo} {clauses}"
-
-        def search_window(
-            start: datetime,
-            end: datetime,
-            lower: Optional[datetime] = None,
-            upper: Optional[datetime] = None,
-        ) -> bool:
-            query = base_query
-            if lower is not None and upper is not None:
-                # Repeated updated qualifiers are ORed, so use a single inclusive range.
-                query += (
-                    f" updated:{lower.strftime('%Y-%m-%dT%H:%M:%SZ')}"
-                    f"..{upper.strftime('%Y-%m-%dT%H:%M:%SZ')}"
-                )
-            elif lower is not None:
-                query += f" updated:>{lower.strftime('%Y-%m-%dT%H:%M:%SZ')}"
-            elif upper is not None:
-                query += f" updated:<={upper.strftime('%Y-%m-%dT%H:%M:%SZ')}"
-            if len(query) > 256:
-                raise RuntimeError(f"Search query too long when attributing {url}")
-            search_url = f"{GITHUB_API_BASE_URL}/search/issues?{urlencode({'q': query, 'per_page': 100})}"
-            capped = False
-            for response in paginate(
-                search_url, headers=headers, deadline=deadline,
-                max_wait_seconds=max_wait_seconds,
-            ):
-                payload = response.json()
-                if payload.get("incomplete_results"):
-                    raise RuntimeError(f"Incomplete search results when attributing {url}")
-                if any(item.get("id") == item_id for item in payload.get("items") or []):
-                    return True
-                if payload.get("total_count", 0) > 1000:
-                    capped = True
-                    break
-            if not capped:
-                return False
-            if end - start <= timedelta(seconds=1):
-                raise RuntimeError(f"Too many search results in one second when attributing {url}")
-            midpoint = start + (end - start) // 2
-            midpoint = midpoint.replace(microsecond=0)
-            return (
-                search_window(start, midpoint, lower, midpoint)
-                or search_window(midpoint, end, midpoint, upper)
-            )
-
-        return search_window(
-            datetime(2008, 1, 1, tzinfo=timezone.utc),
-            datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=1),
-        )
-
-    prefix = f"is:public is:pr repo:{owner}/{repo} "
-    groups: list[list[str]] = []
-    current: list[str] = []
-    for author in authors:
-        candidate = current + [author]
-        query_length = len(prefix) + len(" ".join(f"author:{name}" for name in candidate))
-        if current and (len(candidate) > SEARCH_MAX_BATCH_SIZE or query_length > SEARCH_MAX_QUERY_LENGTH - 75):
-            groups.append(current)
-            current = [author]
-        else:
-            current = candidate
-    if current:
-        groups.append(current)
-
-    for group in groups:
-        known = matching_group_known and len(groups) == 1
-        if not known and not matches(group):
-            continue
-        if len(group) == 1 and not known:
-            return group[0]
-        while len(group) > 1:
-            midpoint = len(group) // 2
-            first = group[:midpoint]
-            group = first if matches(first) else group[midpoint:]
-        if matches(group):
-            return group[0]
-    return None
-
-
 def _rest_pull_request_node(
     url: Any,
     node_id: str,
@@ -1227,8 +1098,6 @@ def verify_pull_request_metadata(
     max_wait_seconds: Optional[float] = None,
     batch_size: int = GRAPHQL_BATCH_SIZE,
     blocked_organizations: Optional[set[str]] = None,
-    search_authors: Optional[list[str]] = None,
-    search_match_is_guaranteed: bool = False,
 ) -> pd.DataFrame:
     """Verify PR authors and creation dates before accepting search results."""
     if prs_df.empty:
@@ -1240,11 +1109,6 @@ def verify_pull_request_metadata(
         result["pr_metadata_verified"] = ""
     if "search_author_login" not in result.columns:
         result["search_author_login"] = ""
-    stale_search = (
-        (result["pr_metadata_verified"] == "search")
-        & ~result["search_author_login"].astype("string").str.lower().isin(authors)
-    )
-    result.loc[stale_search, "pr_metadata_verified"] = ""
     indices = result.index[result["pr_metadata_verified"].fillna("") != "true"].tolist()
     if indices:
         for column in ("user_id", "user_site_admin"):
@@ -1350,7 +1214,6 @@ def verify_pull_request_metadata(
                 max_wait_seconds=max_wait_seconds,
             )
 
-    candidates = search_authors if search_authors is not None else sorted(authors)
     for index in indices:
         status = result.at[index, "pr_metadata_verified"]
         if status in ("true", "retry", "unavailable"):
@@ -1358,26 +1221,20 @@ def verify_pull_request_metadata(
         url = result.at[index, "pull_request_url"] if "pull_request_url" in result.columns else None
         if _pull_request_owner(url) not in blocked_organizations:
             continue
-        existing_author = result.at[index, "search_author_login"]
-        if isinstance(existing_author, str) and existing_author.lower() in authors:
-            author = existing_author
-        elif search_match_is_guaranteed and search_authors is not None and len(search_authors) == 1:
-            author = search_authors[0]
-        else:
-            try:
-                author = _search_pull_request_author(
-                    url, result.at[index, "id"], candidates, headers,
-                    deadline, max_wait_seconds, matching_group_known=search_match_is_guaranteed,
-                )
-            except RateLimitBudgetExceeded as exc:
-                logger.warning("Deferring search-only PR attribution due to rate limits: %s", exc)
-                break
-        if author:
+        author = result.at[index, "user_login"]
+        signals = result.at[index, "agent_signals"] if "agent_signals" in result.columns else ""
+        pr_author = result.at[index, "pr_author_login"] if "pr_author_login" in result.columns else ""
+        if (
+            isinstance(signals, str) and "copilot_author" in signals.split(",")
+            and isinstance(pr_author, str) and pr_author.lower() == "copilot"
+        ):
+            author = pr_author
+        if isinstance(author, str) and author.strip():
             result.at[index, "search_author_login"] = author
             result.at[index, "pr_metadata_verified"] = "search"
         else:
             result.at[index, "pr_metadata_verified"] = ""
-            logger.warning("Could not attribute search-only PR %s; will retry.", url)
+            logger.warning("Search-only PR %s has no returned author; will retry.", url)
 
     tracked = result["user_login"].astype("string").str.lower().isin(authors)
     verified = result["pr_metadata_verified"].fillna("").isin(["true", "retry"])

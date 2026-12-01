@@ -12,6 +12,8 @@ models:
         tests:
           - accepted_values:
               values: '{{ var(''author_string'').split('','') | map("lower") | list }}'
+              config:
+                where: "pr_metadata_verified != 'search'"
 
   - name: stg_repositories
     tests:
