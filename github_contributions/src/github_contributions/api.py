@@ -244,32 +244,41 @@ def iter_author_pull_requests(
         total_count = 0
         last_item_updated_at: Optional[str] = None
 
-        for response in paginate(
-            url,
-            headers=headers,
-            deadline=deadline,
-            max_wait_seconds=max_wait_seconds,
-        ):
-            payload = response.json()
-            total_count = payload.get("total_count", total_count)
-            items = payload.get("items") or []
-            if not items:
-                break
+        try:
+            for response in paginate(
+                url,
+                headers=headers,
+                deadline=deadline,
+                max_wait_seconds=max_wait_seconds,
+            ):
+                payload = response.json()
+                total_count = payload.get("total_count", total_count)
+                items = payload.get("items") or []
+                if not items:
+                    break
 
-            window_count += len(items)
-            last_item_updated_at = (
-                items[-1].get("updated_at") or last_item_updated_at
-            )
+                window_count += len(items)
+                last_item_updated_at = (
+                    items[-1].get("updated_at") or last_item_updated_at
+                )
 
-            new_items = [
-                item for item in items if item.get("id") not in seen_ids
-            ]
-            for item in new_items:
-                if "id" in item:
-                    seen_ids.add(item["id"])
+                new_items = [
+                    item for item in items if item.get("id") not in seen_ids
+                ]
+                for item in new_items:
+                    if "id" in item:
+                        seen_ids.add(item["id"])
 
-            if new_items:
-                yield pd.json_normalize(new_items)
+                if new_items:
+                    yield pd.json_normalize(new_items)
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 422:
+                logger.warning(
+                    "Handle '%s' - Skipping unsearchable GitHub handle (HTTP 422).",
+                    author,
+                )
+                return
+            raise
 
         if (
             window_count == 0

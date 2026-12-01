@@ -270,3 +270,26 @@ def test_plugin_saves_completed_pages_of_in_progress_author_on_early_stop():
     assert list(prs_df["id"]) == [10]
     assert set(repos_df["full_name"]) == {"org/repo-1"}
 
+
+def test_fetch_author_pull_requests_skips_unsearchable_handle_422():
+    response = _make_response(
+        status_code=422,
+        json_data={
+            "message": "Validation Failed",
+            "errors": [
+                {
+                    "message": "The listed users cannot be searched either because the users do not exist or you do not have permission to view the users.",
+                    "resource": "Search",
+                    "field": "q",
+                    "code": "invalid",
+                }
+            ],
+        },
+    )
+
+    with mock.patch("github_contributions.api.requests.get", return_value=response):
+        df = api.fetch_author_pull_requests(author="alexlazarescu", headers={})
+
+    assert df is None
+
+
