@@ -962,7 +962,8 @@ def test_plugin_keeps_tracked_author_returned_by_another_author_search():
     assert list(prs["user_login"]) == ["BOB"]
 
 
-def test_verify_metadata_preserves_attributed_copilot_and_skips_verified():
+@pytest.mark.parametrize("bot_login", ["Copilot", "copilot-swe-agent", "copilot-swe-agent[bot]"])
+def test_verify_metadata_preserves_attributed_copilot_and_skips_verified(bot_login):
     df = pd.DataFrame([
         {
             "node_id": "PR_bot",
@@ -984,14 +985,74 @@ def test_verify_metadata_preserves_attributed_copilot_and_skips_verified():
     payload = {"data": {"nodes": [{
         "id": "PR_bot",
         "createdAt": "2025-01-01T00:00:00Z",
-        "author": {"login": "Copilot"},
+        "author": {"login": bot_login},
     }]}}
     with mock.patch("github_contributions.api.graphql_request", return_value=payload) as query:
         result = api.verify_pull_request_metadata(df, {"alice"}, {})
     assert query.call_args.kwargs["variables"]["ids"] == ["PR_bot"]
     assert list(result["user_login"]) == ["alice", "alice"]
     assert result.iloc[0]["created_at"] == "2025-01-01T00:00:00Z"
-    assert result.iloc[0]["pr_author_login"] == "Copilot"
+    assert result.iloc[0]["pr_author_login"] == bot_login
+
+
+@pytest.mark.parametrize(("authors", "assignees"), [
+    (["alice"], []),
+    (["alice", "bob"], [{"login": "alice"}, {"login": "Copilot"}]),
+])
+def test_copilot_search_attribution_survives_graphql_verification(authors, assignees):
+    response = _make_response(json_data={
+        "total_count": 1,
+        "items": [{
+            "id": 100, "node_id": "PR_bot", "updated_at": "2026-02-25T09:34:14Z",
+            "user": {"login": "Copilot", "type": "Bot"},
+            "assignees": assignees,
+        }],
+    })
+    payload = {"data": {"nodes": [{
+        "id": "PR_bot", "createdAt": "2026-02-25T09:00:00Z",
+        "author": {"login": "copilot-swe-agent"},
+    }]}}
+    with mock.patch("github_contributions.api.requests.get", return_value=response) as get:
+        page = next(api.iter_authors_pull_requests(authors, {}))
+    get.assert_called_once()
+    page = api._prep_and_concat_dfs(pd.DataFrame(columns=DEFAULT_PR_COLUMNS), page)
+    with mock.patch("github_contributions.api.graphql_request", return_value=payload):
+        result = api.verify_pull_request_metadata(page, set(authors), {})
+    assert result.iloc[0]["user_login"] == "alice"
+    assert result.iloc[0]["pr_author_login"] == "copilot-swe-agent"
+    assert result.iloc[0]["pr_metadata_verified"] == "true"
+
+
+def test_ambiguous_copilot_search_is_retained_without_guessing_initiator(caplog):
+    response = _make_response(json_data={
+        "total_count": 1,
+        "items": [{
+            "id": 100, "node_id": "PR_bot", "updated_at": "2026-02-25T09:34:14Z",
+            "user": {"login": "Copilot", "type": "Bot"}, "assignees": [],
+        }],
+    })
+    payload = {"data": {"nodes": [{
+        "id": "PR_bot", "createdAt": "2026-02-25T09:00:00Z",
+        "author": {"login": "copilot-swe-agent"},
+    }]}}
+    with mock.patch("github_contributions.api.requests.get", return_value=response) as get:
+        page = next(api.iter_authors_pull_requests(["alice", "bob"], {}))
+    get.assert_called_once()
+    page = api._prep_and_concat_dfs(pd.DataFrame(columns=DEFAULT_PR_COLUMNS), page)
+    with mock.patch("github_contributions.api.graphql_request", return_value=payload):
+        result = api.verify_pull_request_metadata(page, {"alice", "bob"}, {})
+    assert result.iloc[0]["user_login"] == "Copilot"
+    assert result.iloc[0]["search_author_login"] == "Copilot"
+    assert result.iloc[0]["pr_author_login"] == "copilot-swe-agent"
+    assert result.iloc[0]["pr_metadata_verified"] == "search"
+    assert "Cannot identify the initiator" in caplog.text
+
+
+@pytest.mark.parametrize("bot_login", ["Copilot", "copilot-swe-agent", "copilot-swe-agent[bot]"])
+def test_detect_agent_attribution_recognizes_copilot_author(bot_login):
+    tools, signals = api.detect_agent_attribution({"author": {"login": bot_login}})
+    assert tools == ["Copilot"]
+    assert signals == ["copilot_author"]
 
 
 @pytest.mark.parametrize("payload", [
@@ -1766,6 +1827,72 @@ def test_agent_enrichment_excludes_missing_pr_and_continues():
         result = api.enrich_pull_requests_agent_signals(df, {})
     assert list(result["pr_metadata_verified"]) == ["true", "unavailable"]
     assert list(result["agent_enriched_updated_at"]) == ["2026-02-01T00:00:00Z", ""]
+
+
+def test_agent_enrichment_keeps_commit_with_missing_author_account(caplog):
+    df = pd.DataFrame([
+        {
+            "node_id": "PR_missing_user", "user_login": "alice", "pr_metadata_verified": "true",
+            "updated_at": "2026-02-01T00:00:00Z",
+            "html_url": "https://github.com/org/repo/pull/22",
+        },
+        {
+            "node_id": "PR_good", "user_login": "alice", "pr_metadata_verified": "true",
+            "updated_at": "2026-01-01T00:00:00Z",
+        },
+    ])
+    payload = {
+        "data": {"nodes": [
+            {
+                "id": "PR_missing_user", "author": {"login": "alice"},
+                "commits": {"nodes": [{"commit": {
+                    "message": "Fix\n\nCo-authored-by: Copilot <copilot@example.com>",
+                    "authors": {"nodes": [{
+                        "name": "Alice", "email": "alice@example.com", "user": None,
+                    }]},
+                }}]},
+            },
+            {"id": "PR_good", "author": {"login": "alice"}},
+        ]},
+        "errors": [{
+            "type": "NOT_FOUND",
+            "path": ["nodes", 0, "commits", "nodes", 0, "commit", "authors", "nodes", 0, "user"],
+            "message": "Not Found",
+        }],
+    }
+    with mock.patch("github_contributions.api.graphql_request", return_value=payload):
+        result = api.enrich_pull_requests_agent_signals(df, {})
+    assert list(result["pr_metadata_verified"]) == ["true", "true"]
+    assert list(result["agent_enriched_updated_at"]) == ["2026-02-01T00:00:00Z", "2026-01-01T00:00:00Z"]
+    assert result.iloc[0]["commit_authors"] == "Alice <alice@example.com>"
+    assert result.iloc[0]["agent_tools"] == "Copilot"
+    assert "Commit author account unavailable" in caplog.text
+    assert "org/repo/pull/22" in caplog.text
+
+
+@pytest.mark.parametrize(("error_type", "field", "user"), [
+    ("FORBIDDEN", "user", None),
+    ("NOT_FOUND", "email", None),
+    ("NOT_FOUND", "user", {"login": "alice"}),
+])
+def test_agent_enrichment_does_not_ignore_other_nested_errors(error_type, field, user):
+    df = pd.DataFrame([{
+        "node_id": "PR_1", "user_login": "alice", "updated_at": "2026-01-01T00:00:00Z",
+    }])
+    payload = {
+        "data": {"nodes": [{
+            "id": "PR_1",
+            "commits": {"nodes": [{"commit": {"authors": {"nodes": [{"user": user}]}}}]},
+        }]},
+        "errors": [{
+            "type": error_type,
+            "path": ["nodes", 0, "commits", "nodes", 0, "commit", "authors", "nodes", 0, field],
+            "message": "Unexpected",
+        }],
+    }
+    with mock.patch("github_contributions.api.graphql_request", return_value=payload):
+        with pytest.raises(RuntimeError, match="metadata lookup failed"):
+            api.enrich_pull_requests_agent_signals(df, {})
 
 
 @pytest.mark.parametrize("url, response_id", [
