@@ -9,3 +9,5 @@ models:
               arguments:
                 to: ref('fct_repositories')
                 field: full_name
+              config:
+                where: "pr_metadata_verified != 'search'"
