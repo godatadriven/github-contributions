@@ -127,9 +127,9 @@ def test_plugin_keeps_prs_and_repos_consistent_on_early_stop():
     plugin = Plugin()
     plugin.initialize({"fetch_timeout_seconds": 300})
 
-    def fake_fetch_prs(author, headers, last_update=None, deadline=None, max_wait_seconds=None):
+    def fake_iter_prs(author, headers, last_update=None, deadline=None, max_wait_seconds=None):
         if author == "alice":
-            return pd.DataFrame(
+            yield pd.DataFrame(
                 [
                     {
                         "id": 1,
@@ -139,8 +139,9 @@ def test_plugin_keeps_prs_and_repos_consistent_on_early_stop():
                     }
                 ]
             )
+            return
         if author == "bob":
-            return pd.DataFrame(
+            yield pd.DataFrame(
                 [
                     {
                         "id": 2,
@@ -156,6 +157,7 @@ def test_plugin_keeps_prs_and_repos_consistent_on_early_stop():
                     },
                 ]
             )
+            return
         raise AssertionError(f"Should not fetch {author} after stopping early")
 
     def fake_fetch_repo(repository, headers, deadline=None, max_wait_seconds=None):
@@ -164,7 +166,7 @@ def test_plugin_keeps_prs_and_repos_consistent_on_early_stop():
         return pd.DataFrame([{"id": hash(repository), "full_name": repository}])
 
     with (
-        mock.patch("github_contributions.api.fetch_author_pull_requests", side_effect=fake_fetch_prs),
+        mock.patch("github_contributions.api.iter_author_pull_requests", side_effect=fake_iter_prs),
         mock.patch("github_contributions.api.fetch_single_repository", side_effect=fake_fetch_repo),
     ):
         prs_df = plugin._pull_requests_to_df({"alice", "bob", "charlie"})
@@ -179,3 +181,92 @@ def test_plugin_keeps_prs_and_repos_consistent_on_early_stop():
     # org/repo-b1 was already fetched before the stop and is preserved for next run.
     assert set(repos_df["full_name"]) == {"org/repo-a", "org/repo-b1"}
     assert list(repos_df.columns) == DEFAULT_REPO_COLUMNS
+
+
+def test_fetch_author_pull_requests_paginates_across_search_windows():
+    requested_urls: list[str] = []
+
+    def fake_get(url, **kwargs):
+        requested_urls.append(url)
+        if "updated:>=" not in url:
+            return _make_response(
+                json_data={
+                    "total_count": 3,
+                    "items": [
+                        {"id": 1, "updated_at": "2024-01-01T00:00:00Z"},
+                        {"id": 2, "updated_at": "2024-06-01T12:00:00Z"},
+                    ],
+                }
+            )
+        return _make_response(
+            json_data={
+                "total_count": 2,
+                "items": [
+                    {"id": 2, "updated_at": "2024-06-01T12:00:00Z"},
+                    {"id": 3, "updated_at": "2025-01-01T00:00:00Z"},
+                ],
+            }
+        )
+
+    with mock.patch("github_contributions.api.requests.get", side_effect=fake_get):
+        df = api.fetch_author_pull_requests(author="alice", headers={})
+
+    assert len(requested_urls) == 2
+    assert "sort=updated&order=asc" in requested_urls[0]
+    assert "updated:>=2024-06-01T12:00:00Z" in requested_urls[1]
+    assert list(df["id"]) == [1, 2, 3]
+
+
+def test_fetch_author_pull_requests_stops_if_cursor_does_not_advance():
+    def fake_get(url, **kwargs):
+        return _make_response(
+            json_data={
+                "total_count": 5,
+                "items": [
+                    {"id": 1, "updated_at": "2024-06-01T12:00:00Z"},
+                ],
+            }
+        )
+
+    with mock.patch("github_contributions.api.requests.get", side_effect=fake_get) as mock_get:
+        df = api.fetch_author_pull_requests(
+            author="alice",
+            headers={},
+            last_update="2024-06-01T12:00:00Z",
+        )
+
+    assert mock_get.call_count == 1
+    assert list(df["id"]) == [1]
+
+
+def test_plugin_saves_completed_pages_of_in_progress_author_on_early_stop():
+    Plugin = _import_plugin_class()
+    plugin = Plugin()
+    plugin.initialize({"fetch_timeout_seconds": 300})
+
+    def fake_iter_prs(author, headers, last_update=None, deadline=None, max_wait_seconds=None):
+        yield pd.DataFrame(
+            [
+                {
+                    "id": 10,
+                    "html_url": "https://github.com/org/repo-1/pull/10",
+                    "user_login": "alice",
+                    "updated_at": "2024-01-01T00:00:00Z",
+                }
+            ]
+        )
+        raise api.RateLimitBudgetExceeded("rate limit exceeded on page 2")
+
+    def fake_fetch_repo(repository, headers, deadline=None, max_wait_seconds=None):
+        return pd.DataFrame([{"id": hash(repository), "full_name": repository}])
+
+    with (
+        mock.patch("github_contributions.api.iter_author_pull_requests", side_effect=fake_iter_prs),
+        mock.patch("github_contributions.api.fetch_single_repository", side_effect=fake_fetch_repo),
+    ):
+        prs_df = plugin._pull_requests_to_df({"alice"})
+        repos_df = plugin._repositories_to_df()
+
+    assert list(prs_df["id"]) == [10]
+    assert set(repos_df["full_name"]) == {"org/repo-1"}
+

@@ -253,19 +253,21 @@ class Plugin(BasePlugin):
 
         for author in ordered_authors:
             last_update = self._duckdb_known_author_updates.get(author.lower())
+            author_counter = 0
             try:
-                author_df = github_api.fetch_author_pull_requests(
+                for page_df in github_api.iter_author_pull_requests(
                     author=author,
                     headers=self.headers,
                     last_update=last_update,
                     deadline=self._deadline,
                     max_wait_seconds=self._max_wait_seconds,
-                )
-                if author_df is not None and not author_df.empty:
-                    author_repos = extract_repositories_from_pull_requests(author_df)
+                ):
+                    if page_df is None or page_df.empty:
+                        continue
+                    page_repos = extract_repositories_from_pull_requests(page_df)
                     missing_repos = sorted(
                         repo
-                        for repo in author_repos
+                        for repo in page_repos
                         if pd.notna(repo) and repo not in known_repos
                     )
                     for repo in missing_repos:
@@ -281,22 +283,22 @@ class Plugin(BasePlugin):
                             known_repos.update(
                                 repo_df["full_name"].dropna().tolist()
                             )
-                    prs_df = github_api._prep_and_concat_dfs(prs_df, author_df)
-                    counter = len(author_df)
-                else:
-                    counter = 0
+                    prs_df = github_api._prep_and_concat_dfs(prs_df, page_df)
+                    author_counter += len(page_df)
                 completed_authors += 1
                 self.logger.info(
-                    f"Handle '{author}' - Fetched {counter} new pull requests {'since ' + last_update if last_update else ''}"
+                    f"Handle '{author}' - Fetched {author_counter} new pull requests {'since ' + last_update if last_update else ''}"
                 )
             except github_api.RateLimitBudgetExceeded as exc:
                 self._stopped_early = True
                 remaining_authors = len(ordered_authors) - completed_authors
                 self.logger.warning(
-                    "Stopping early (%s). Saved data for %d/%d authors; %d author(s) deferred to next run.",
+                    "Stopping early (%s). Saved data for %d/%d authors (%d PRs from in-progress '%s'); %d author(s) deferred to next run.",
                     exc,
                     completed_authors,
                     len(ordered_authors),
+                    author_counter,
+                    author,
                     remaining_authors,
                 )
                 break
