@@ -1,3 +1,16 @@
+{% macro nullable_cast(column, type) -%}
+    cast(nullif(cast({{ column }} as varchar), '') as {{ type }})
+{%- endmacro %}
+
+with source as (
+    select *,
+        pr_metadata_verified = 'search'
+        and (
+            lower(user_login) != lower(search_author_login)
+            or contains(coalesce(agent_signals, ''), 'copilot_author')
+        ) as search_author_differs
+    from {{ ref("src_deduplicated_pull_requests") }}
+)
 select
     cast(url as varchar) as url,
     cast(repository_url as varchar) as repository_url,
@@ -11,24 +24,24 @@ select
     cast(title as varchar) as title,
 
     -- user
-    cast(user_login as varchar) as user_login,
-    cast(user_id as integer) as user_id,
-    cast(user_node_id as varchar) as user_node_id,
-    cast(user_avatar_url as varchar) as user_avatar_url,
-    cast(user_gravatar_id as varchar) as user_gravatar_id,
-    cast(user_url as varchar) as user_url,
-    cast(user_html_url as varchar) as user_html_url,
-    cast(user_followers_url as varchar) as user_followers_url,
-    cast(user_following_url as varchar) as user_following_url,
-    cast(user_gists_url as varchar) as user_gists_url,
-    cast(user_starred_url as varchar) as user_starred_url,
-    cast(user_subscriptions_url as varchar) as user_subscription_url,
-    cast(user_organizations_url as varchar) as user_organizations_url,
-    cast(user_repos_url as varchar) as user_repose_url,
-    cast(user_events_url as varchar) as user_events_url,
-    cast(user_received_events_url as varchar) as user_received_events_url,
-    cast(user_type as varchar) as user_type,
-    cast(user_site_admin as boolean) as user_site_admin,
+    cast(case when pr_metadata_verified = 'search' then search_author_login else user_login end as varchar) as user_login,
+    case when not search_author_differs then {{ nullable_cast('user_id', 'integer') }} end as user_id,
+    case when not search_author_differs then cast(user_node_id as varchar) end as user_node_id,
+    case when not search_author_differs then cast(user_avatar_url as varchar) end as user_avatar_url,
+    case when not search_author_differs then cast(user_gravatar_id as varchar) end as user_gravatar_id,
+    case when not search_author_differs then cast(user_url as varchar) end as user_url,
+    case when not search_author_differs then cast(user_html_url as varchar) end as user_html_url,
+    case when not search_author_differs then cast(user_followers_url as varchar) end as user_followers_url,
+    case when not search_author_differs then cast(user_following_url as varchar) end as user_following_url,
+    case when not search_author_differs then cast(user_gists_url as varchar) end as user_gists_url,
+    case when not search_author_differs then cast(user_starred_url as varchar) end as user_starred_url,
+    case when not search_author_differs then cast(user_subscriptions_url as varchar) end as user_subscription_url,
+    case when not search_author_differs then cast(user_organizations_url as varchar) end as user_organizations_url,
+    case when not search_author_differs then cast(user_repos_url as varchar) end as user_repose_url,
+    case when not search_author_differs then cast(user_events_url as varchar) end as user_events_url,
+    case when not search_author_differs then cast(user_received_events_url as varchar) end as user_received_events_url,
+    case when not search_author_differs then cast(user_type as varchar) end as user_type,
+    case when not search_author_differs then {{ nullable_cast('user_site_admin', 'boolean') }} end as user_site_admin,
 
     -- labels : Can not select because is a list
     -- CAST(labels_id AS BIGINT) As labels_id,
@@ -39,11 +52,11 @@ select
     -- CAST(labels_default AS BOOLEAN) AS labels_default,
     -- CAST(labels_description AS VARCHAR) AS labels_description,
     cast(state as varchar) as state,
-    cast(locked as boolean) as locked,
+    {{ nullable_cast('locked', 'boolean') }} as locked,
 
     -- assignee
     cast(assignee_login as varchar) as assignee_login,
-    cast(assignee_id as integer) as assignee_id,
+    {{ nullable_cast('assignee_id', 'integer') }} as assignee_id,
     cast(assignee_node_id as varchar) as assignee_node_id,
     cast(assignee_avatar_url as varchar) as assignee_avatar_url,
     cast(assignee_gravatar_id as varchar) as assignee_gravatar_id,
@@ -59,7 +72,7 @@ select
     cast(assignee_events_url as varchar) as assignee_events_url,
     cast(assignee_received_events_url as varchar) as assignee_received_events_url,
     cast(assignee_type as varchar) as assignee_type,
-    cast(assignee_site_admin as boolean) as assignee_site_admin,
+    {{ nullable_cast('assignee_site_admin', 'boolean') }} as assignee_site_admin,
 
     -- assignees - Can not select because is a list
     -- CAST(assignees_login AS VARCHAR) AS assignees_login,
@@ -84,13 +97,13 @@ select
     cast(milestone_url as varchar) as milestone_url,
     cast(milestone_html_url as varchar) as milestone_html_url,
     cast(milestone_labels_url as varchar) as milestone_labels_url,
-    cast(milestone_id as integer) as milestone_id,
+    {{ nullable_cast('milestone_id', 'bigint') }} as milestone_id,
     cast(milestone_node_id as varchar) as milestone_node_id,
-    cast(milestone_number as tinyint) as milestone_number,
+    {{ nullable_cast('milestone_number', 'bigint') }} as milestone_number,
     cast(milestone_title as varchar) as milestone_title,
     cast(milestone_description as varchar) as milestone_description,
-    cast(milestone_open_issues as tinyint) as milestone_open_issues,
-    cast(milestone_closed_issues as tinyint) as milestone_closed_issues,
+    {{ nullable_cast('milestone_open_issues', 'bigint') }} as milestone_open_issues,
+    {{ nullable_cast('milestone_closed_issues', 'bigint') }} as milestone_closed_issues,
     cast(milestone_state as varchar) as milestone_state,
     cast(milestone_created_at as varchar) as milestone_created_at,
     cast(milestone_updated_at as varchar) as milestone_updated_at,
@@ -99,7 +112,7 @@ select
 
     -- milestone_creator
     cast(milestone_creator_login as varchar) as milestone_creator_login,
-    cast(milestone_creator_id as integer) as milestone_creator_id,
+    {{ nullable_cast('milestone_creator_id', 'bigint') }} as milestone_creator_id,
     cast(milestone_creator_node_id as varchar) as milestone_creator_node_id,
     cast(milestone_creator_avatar_url as varchar) as milestone_creator_avatar_url,
     cast(milestone_creator_gravatar_id as varchar) as milestone_creator_gravatar_id,
@@ -121,15 +134,15 @@ select
         milestone_creator_received_events_url as varchar
     ) as milestone_creator_received_events_url,
     cast(milestone_creator_type as varchar) as milestone_creator_type,
-    cast(milestone_creator_site_admin as boolean) as site_admin,
+    {{ nullable_cast('milestone_creator_site_admin', 'boolean') }} as site_admin,
 
-    cast(comments as bigint) as comments,
+    {{ nullable_cast('comments', 'bigint') }} as comments,
     cast(created_at as varchar) as created_at,
     cast(updated_at as varchar) as updated_at,
     cast(closed_at as varchar) as closed_at,
     cast(author_association as varchar) as author_association,
     cast(active_lock_reason as varchar) as active_lock_reason,
-    cast(draft as boolean) as draft,
+    {{ nullable_cast('draft', 'boolean') }} as draft,
 
     -- pull_request
     cast(pull_request_url as varchar) as pull_request_url,
@@ -142,20 +155,20 @@ select
 
     -- reactions
     cast(reactions_url as varchar) as reactions_url,
-    cast(reactions_total_count as tinyint) as reactions_total_count,
-    cast("reactions_+1" as tinyint) as reactions_plus_one,
-    cast("reactions_-1" as tinyint) as reactions_minus_one,
-    cast(reactions_laugh as tinyint) as reactions_laugh,
-    cast(reactions_hooray as tinyint) as reactions_hooray,
-    cast(reactions_confused as tinyint) as reactions_confused,
-    cast(reactions_heart as tinyint) as reactions_heart,
-    cast(reactions_rocket as tinyint) reactions_rocket,
-    cast(reactions_eyes as tinyint) as reactions_eyes,
+    {{ nullable_cast('reactions_total_count', 'bigint') }} as reactions_total_count,
+    {{ nullable_cast('"reactions_+1"', 'bigint') }} as reactions_plus_one,
+    {{ nullable_cast('"reactions_-1"', 'bigint') }} as reactions_minus_one,
+    {{ nullable_cast('reactions_laugh', 'bigint') }} as reactions_laugh,
+    {{ nullable_cast('reactions_hooray', 'bigint') }} as reactions_hooray,
+    {{ nullable_cast('reactions_confused', 'bigint') }} as reactions_confused,
+    {{ nullable_cast('reactions_heart', 'bigint') }} as reactions_heart,
+    {{ nullable_cast('reactions_rocket', 'bigint') }} as reactions_rocket,
+    {{ nullable_cast('reactions_eyes', 'bigint') }} as reactions_eyes,
 
     cast(timeline_url as varchar) as timeline_url,
-    cast(performed_via_github_app as integer) as performed_via_github_app,
-    cast(state_reason as integer) as state_reason,
-    cast(score as double) as score,
+    {{ nullable_cast('performed_via_github_app', 'integer') }} as performed_via_github_app,
+    cast(nullif(state_reason, '') as varchar) as state_reason,
+    {{ nullable_cast('score', 'double') }} as score,
     cast(pr_author_login as varchar) as pr_author_login,
     cast(head_ref_name as varchar) as head_ref_name,
     cast(commit_authors as varchar) as commit_authors,
@@ -163,5 +176,6 @@ select
     cast(agent_tools as varchar) as agent_tools,
     cast(agent_signals as varchar) as agent_signals,
     cast(agent_enriched_updated_at as varchar) as agent_enriched_updated_at,
-from {{ ref("src_deduplicated_pull_requests") }}
-where pr_metadata_verified in ('true', 'retry')
+    cast(pr_metadata_verified as varchar) as pr_metadata_verified,
+from source
+where pr_metadata_verified in ('true', 'retry', 'search')

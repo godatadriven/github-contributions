@@ -117,6 +117,7 @@ DEFAULT_PR_COLUMNS = [
     "agent_signals",
     "agent_enriched_updated_at",
     "pr_metadata_verified",
+    "search_author_login",
 ]
 DEFAULT_REPO_COLUMNS = [
     "id",

@@ -256,11 +256,14 @@ class Plugin(BasePlugin):
         out - pd.DataFrame
         """
         author_logins = {author.lower() for author in authors}
+        blocked_organizations: set[str] = set()
         prs_df = self._duckdb_src_pull_requests_df
         if not prs_df.empty:
             prs_df = github_api.verify_pull_request_metadata(
                 prs_df, author_logins, self.headers,
                 deadline=self._deadline, max_wait_seconds=self._max_wait_seconds,
+                blocked_organizations=blocked_organizations,
+                search_authors=sorted(authors),
             )
             verified_prs = prs_df[prs_df["pr_metadata_verified"].isin(["true", "retry"])]
             updates = verified_prs.groupby("user_login")["updated_at"].max()
@@ -335,11 +338,14 @@ class Plugin(BasePlugin):
                     page_df = github_api.verify_pull_request_metadata(
                         page_df, author_logins, self.headers,
                         deadline=self._deadline, max_wait_seconds=self._max_wait_seconds,
+                        blocked_organizations=blocked_organizations,
+                        search_authors=batch_authors,
+                        search_match_is_guaranteed=True,
                     )
                     if page_df.empty:
                         continue
                     deferred_ids = page_df.loc[
-                        page_df["pr_metadata_verified"] == "", "id"
+                        ~page_df["pr_metadata_verified"].isin(["true", "retry"]), "id"
                     ]
                     previous = prs_df.loc[
                         prs_df["id"].isin(deferred_ids)
@@ -408,6 +414,7 @@ class Plugin(BasePlugin):
             since=self._agent_enrichment_since,
             deadline=self._deadline,
             max_wait_seconds=self._max_wait_seconds,
+            blocked_organizations=blocked_organizations,
         )
 
         self._repositories_df = repos_df

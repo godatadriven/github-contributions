@@ -1,8 +1,9 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 import re
 import time
 from typing import Any, Iterator, Optional
+from urllib.parse import urlencode
 import pandas as pd
 import requests
 from requests.models import Response
@@ -927,6 +928,117 @@ def graphql_request(
         return payload
 
 
+def _pull_request_search_target(url: Any) -> Optional[tuple[str, str, str]]:
+    if not isinstance(url, str):
+        return None
+    match = re.fullmatch(
+        r"https://api\.github\.com/repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pulls/([1-9][0-9]*)",
+        url,
+    )
+    return match.groups() if match else None
+
+
+def _pull_request_owner(url: Any) -> Optional[str]:
+    target = _pull_request_search_target(url)
+    return target[0].lower() if target else None
+
+
+def _search_pull_request_author(
+    url: Any,
+    item_id: Any,
+    authors: list[str],
+    headers: dict[str, str],
+    deadline: Optional[float],
+    max_wait_seconds: Optional[float],
+    matching_group_known: bool = False,
+) -> Optional[str]:
+    """Find the tracked author whose search matches this exact PR."""
+    target = _pull_request_search_target(url)
+    if target is None or pd.isna(item_id) or item_id == "":
+        raise ValueError("Cannot attribute a search-only pull request without its URL and ID")
+    owner, repo, _ = target
+    def matches(candidates: list[str]) -> bool:
+        clauses = " ".join(f"author:{author}" for author in candidates)
+        base_query = f"is:public is:pr repo:{owner}/{repo} {clauses}"
+
+        def search_window(
+            start: datetime,
+            end: datetime,
+            lower: Optional[datetime] = None,
+            upper: Optional[datetime] = None,
+        ) -> bool:
+            query = base_query
+            if lower is not None and upper is not None:
+                # Repeated updated qualifiers are ORed, so use a single inclusive range.
+                query += (
+                    f" updated:{lower.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+                    f"..{upper.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+                )
+            elif lower is not None:
+                query += f" updated:>{lower.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+            elif upper is not None:
+                query += f" updated:<={upper.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+            if len(query) > 256:
+                raise RuntimeError(f"Search query too long when attributing {url}")
+            search_url = f"{GITHUB_API_BASE_URL}/search/issues?{urlencode({'q': query, 'per_page': 100})}"
+            capped = False
+            for response in paginate(
+                search_url, headers=headers, deadline=deadline,
+                max_wait_seconds=max_wait_seconds,
+            ):
+                payload = response.json()
+                if payload.get("incomplete_results"):
+                    raise RuntimeError(f"Incomplete search results when attributing {url}")
+                if any(item.get("id") == item_id for item in payload.get("items") or []):
+                    return True
+                if payload.get("total_count", 0) > 1000:
+                    capped = True
+                    break
+            if not capped:
+                return False
+            if end - start <= timedelta(seconds=1):
+                raise RuntimeError(f"Too many search results in one second when attributing {url}")
+            midpoint = start + (end - start) // 2
+            midpoint = midpoint.replace(microsecond=0)
+            return (
+                search_window(start, midpoint, lower, midpoint)
+                or search_window(midpoint, end, midpoint, upper)
+            )
+
+        return search_window(
+            datetime(2008, 1, 1, tzinfo=timezone.utc),
+            datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=1),
+        )
+
+    prefix = f"is:public is:pr repo:{owner}/{repo} "
+    groups: list[list[str]] = []
+    current: list[str] = []
+    for author in authors:
+        candidate = current + [author]
+        query_length = len(prefix) + len(" ".join(f"author:{name}" for name in candidate))
+        if current and (len(candidate) > SEARCH_MAX_BATCH_SIZE or query_length > SEARCH_MAX_QUERY_LENGTH - 75):
+            groups.append(current)
+            current = [author]
+        else:
+            current = candidate
+    if current:
+        groups.append(current)
+
+    for group in groups:
+        known = matching_group_known and len(groups) == 1
+        if not known and not matches(group):
+            continue
+        if len(group) == 1 and not known:
+            return group[0]
+        while len(group) > 1:
+            midpoint = len(group) // 2
+            first = group[:midpoint]
+            group = first if matches(first) else group[midpoint:]
+        if matches(group):
+            return group[0]
+    return None
+
+
 def _rest_pull_request_node(
     url: Any,
     node_id: str,
@@ -936,10 +1048,7 @@ def _rest_pull_request_node(
     include_commits: bool,
 ) -> dict[str, Any]:
     """Fetch a PR using the same credentials when GraphQL is IP-restricted."""
-    if not isinstance(url, str) or not re.fullmatch(
-        r"https://api\.github\.com/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pulls/[1-9][0-9]*",
-        url,
-    ):
+    if _pull_request_owner(url) is None:
         raise ValueError(f"Invalid pull request API URL: {url!r}")
     response = next(
         paginate(
@@ -1005,6 +1114,7 @@ def _resolve_ip_restricted_nodes(
     headers: dict[str, str],
     deadline: Optional[float],
     max_wait_seconds: Optional[float],
+    blocked_organizations: set[str],
     include_commits: bool = False,
 ) -> tuple[list[Any], set[int]]:
     """Replace only IP-allow-list GraphQL failures with authenticated REST results."""
@@ -1033,15 +1143,21 @@ def _resolve_ip_restricted_nodes(
     deferred: set[int] = set()
     logger = logging.getLogger(__name__)
     for position in sorted(blocked):
+        if "pull_request_url" not in prs_df.columns:
+            raise ValueError("IP-restricted pull request is missing its REST URL")
+        url = prs_df.at[indices[position], "pull_request_url"]
+        owner = _pull_request_owner(url)
+        if owner in blocked_organizations:
+            resolved[position] = None
+            deferred.add(position)
+            continue
         logger.warning(
             "GraphQL is IP-restricted for PR node %s; trying authenticated REST.",
             ids[position],
         )
-        if "pull_request_url" not in prs_df.columns:
-            raise ValueError("IP-restricted pull request is missing its REST URL")
         try:
             resolved[position] = _rest_pull_request_node(
-                prs_df.at[indices[position], "pull_request_url"],
+                url,
                 ids[position],
                 headers,
                 deadline,
@@ -1051,6 +1167,8 @@ def _resolve_ip_restricted_nodes(
         except requests.HTTPError as exc:
             if exc.response is None or exc.response.status_code != 403:
                 raise
+            if owner is not None and (not include_commits or exc.response.url == url):
+                blocked_organizations.add(owner)
             logger.warning(
                 "REST also denied access to IP-restricted PR node %s; deferring it for retry.",
                 ids[position],
@@ -1067,13 +1185,25 @@ def verify_pull_request_metadata(
     deadline: Optional[float] = None,
     max_wait_seconds: Optional[float] = None,
     batch_size: int = GRAPHQL_BATCH_SIZE,
+    blocked_organizations: Optional[set[str]] = None,
+    search_authors: Optional[list[str]] = None,
+    search_match_is_guaranteed: bool = False,
 ) -> pd.DataFrame:
     """Verify PR authors and creation dates before accepting search results."""
     if prs_df.empty:
         return prs_df
+    if blocked_organizations is None:
+        blocked_organizations = set()
     result = prs_df.copy()
     if "pr_metadata_verified" not in result.columns:
         result["pr_metadata_verified"] = ""
+    if "search_author_login" not in result.columns:
+        result["search_author_login"] = ""
+    stale_search = (
+        (result["pr_metadata_verified"] == "search")
+        & ~result["search_author_login"].astype("string").str.lower().isin(authors)
+    )
+    result.loc[stale_search, "pr_metadata_verified"] = ""
     indices = result.index[result["pr_metadata_verified"].fillna("") != "true"].tolist()
     if indices:
         for column in ("user_id", "user_site_admin"):
@@ -1082,6 +1212,13 @@ def verify_pull_request_metadata(
     logger = logging.getLogger(__name__)
     for start in range(0, len(indices), batch_size):
         batch = indices[start : start + batch_size]
+        if blocked_organizations and "pull_request_url" in result.columns:
+            batch = [
+                index for index in batch
+                if _pull_request_owner(result.at[index, "pull_request_url"]) not in blocked_organizations
+            ]
+        if not batch:
+            continue
         ids = [
             result.at[index, "node_id"]
             if isinstance(result.at[index, "node_id"], str)
@@ -1099,7 +1236,8 @@ def verify_pull_request_metadata(
         )
         data = payload.get("data") or {}
         nodes, deferred = _resolve_ip_restricted_nodes(
-            payload, ids, result, batch, headers, deadline, max_wait_seconds
+            payload, ids, result, batch, headers, deadline, max_wait_seconds,
+            blocked_organizations,
         )
         for position, (index, node_id, node) in enumerate(zip(batch, ids, nodes)):
             if position in deferred:
@@ -1163,6 +1301,35 @@ def verify_pull_request_metadata(
                 deadline=deadline,
                 max_wait_seconds=max_wait_seconds,
             )
+
+    candidates = search_authors if search_authors is not None else sorted(authors)
+    for index in indices:
+        status = result.at[index, "pr_metadata_verified"]
+        if status in ("true", "retry"):
+            continue
+        url = result.at[index, "pull_request_url"] if "pull_request_url" in result.columns else None
+        if _pull_request_owner(url) not in blocked_organizations:
+            continue
+        existing_author = result.at[index, "search_author_login"]
+        if isinstance(existing_author, str) and existing_author.lower() in authors:
+            author = existing_author
+        elif search_match_is_guaranteed and search_authors is not None and len(search_authors) == 1:
+            author = search_authors[0]
+        else:
+            try:
+                author = _search_pull_request_author(
+                    url, result.at[index, "id"], candidates, headers,
+                    deadline, max_wait_seconds, matching_group_known=search_match_is_guaranteed,
+                )
+            except RateLimitBudgetExceeded as exc:
+                logger.warning("Deferring search-only PR attribution due to rate limits: %s", exc)
+                break
+        if author:
+            result.at[index, "search_author_login"] = author
+            result.at[index, "pr_metadata_verified"] = "search"
+        else:
+            result.at[index, "pr_metadata_verified"] = ""
+            logger.warning("Could not attribute search-only PR %s; will retry.", url)
 
     tracked = result["user_login"].astype("string").str.lower().isin(authors)
     verified = result["pr_metadata_verified"].fillna("").isin(["true", "retry"])
@@ -1293,6 +1460,7 @@ def enrich_pull_requests_agent_signals(
     batch_size: int = GRAPHQL_BATCH_SIZE,
     deadline: Optional[float] = None,
     max_wait_seconds: Optional[float] = None,
+    blocked_organizations: Optional[set[str]] = None,
 ) -> pd.DataFrame:
     """Enrich pull requests with agent co-authorship and attribution via GraphQL.
 
@@ -1304,6 +1472,8 @@ def enrich_pull_requests_agent_signals(
     logger = logging.getLogger(__name__)
     if prs_df.empty:
         return prs_df
+    if blocked_organizations is None:
+        blocked_organizations = set()
 
     prs_df = prs_df.copy()
     for col in (
@@ -1349,6 +1519,13 @@ def enrich_pull_requests_agent_signals(
 
     for start in range(0, total_candidates, batch_size):
         batch_indices = candidate_indices[start : start + batch_size]
+        if blocked_organizations and "pull_request_url" in prs_df.columns:
+            batch_indices = [
+                index for index in batch_indices
+                if _pull_request_owner(prs_df.at[index, "pull_request_url"]) not in blocked_organizations
+            ]
+        if not batch_indices:
+            continue
         batch_node_ids = [str(prs_df.at[idx, "node_id"]) for idx in batch_indices]
 
         try:
@@ -1386,6 +1563,7 @@ def enrich_pull_requests_agent_signals(
                 headers,
                 deadline,
                 max_wait_seconds,
+                blocked_organizations,
                 include_commits=True,
             )
         except (RateLimitBudgetExceeded, requests.HTTPError) as exc:
