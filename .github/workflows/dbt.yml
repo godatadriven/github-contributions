@@ -45,6 +45,9 @@ jobs:
           branch: main
         continue-on-error: true
 
+      - name: Compile dbt models
+        run: dbt compile --no-populate-cache --no-introspect
+
       - name: dbt build
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

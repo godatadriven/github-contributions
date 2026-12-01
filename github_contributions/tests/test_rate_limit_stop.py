@@ -1447,11 +1447,13 @@ def test_staging_includes_search_only_pr_with_returned_author():
     ])
     connection = duckdb.connect()
     connection.register("fixture", df)
-    template = (
-        Path(__file__).resolve().parents[2] / "models" / "staging" / "stg_pull_requests.sql"
-    ).read_text()
-    sql = jinja2.Environment(undefined=jinja2.StrictUndefined).from_string(template).render(
-        ref=lambda _: "fixture"
+    root = Path(__file__).resolve().parents[2]
+    template = (root / "models" / "staging" / "stg_pull_requests.sql").read_text()
+    macro = (root / "macros" / "nullable_cast.sql").read_text()
+    environment = jinja2.Environment(undefined=jinja2.StrictUndefined)
+    sql = environment.from_string(template).render(
+        ref=lambda _: "fixture",
+        nullable_cast=environment.from_string(macro).module.nullable_cast,
     )
     rows = connection.execute(sql).fetchdf().sort_values("id")
     assert list(rows["id"]) == [1, 2, 5]
