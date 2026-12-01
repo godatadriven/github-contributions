@@ -116,6 +116,7 @@ DEFAULT_PR_COLUMNS = [
     "agent_tools",
     "agent_signals",
     "agent_enriched_updated_at",
+    "pr_metadata_verified",
 ]
 DEFAULT_REPO_COLUMNS = [
     "id",
