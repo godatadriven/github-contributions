@@ -345,7 +345,7 @@ class Plugin(BasePlugin):
                     if page_df.empty:
                         continue
                     deferred_ids = page_df.loc[
-                        ~page_df["pr_metadata_verified"].isin(["true", "retry"]), "id"
+                        page_df["pr_metadata_verified"].isin(["", "search"]), "id"
                     ]
                     previous = prs_df.loc[
                         prs_df["id"].isin(deferred_ids)
