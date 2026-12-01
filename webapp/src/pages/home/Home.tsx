@@ -75,84 +75,113 @@ function Home() {
         [selectedYear]
     );
     const filters = [authorFilter, organizationFilter, repositoryFilter, ownerFilter, yearFilter, starsFilter];
-    const weekStartsQuery = selectedYear
+    const filterClause = useQueryFilter(filters);
+    const primaryChartQuery = selectedYear
         ? `
-        SELECT DATE_TRUNC('week', start_date) AS week_start
-        FROM (
-            WITH recursive weeks AS (
-                SELECT DATE '${selectedYear}-01-01' AS start_date,
-                    LEAST(CURRENT_DATE, DATE '${selectedYear}-12-31') AS end_date
-                UNION ALL
-                SELECT start_date + INTERVAL '1 week',
-                    end_date
+        WITH week_starts AS (
+            SELECT DATE_TRUNC('week', start_date) AS week_start
+            FROM (
+                WITH recursive weeks AS (
+                    SELECT DATE '${selectedYear}-01-01' AS start_date,
+                        LEAST(CURRENT_DATE, DATE '${selectedYear}-12-31') AS end_date
+                    UNION ALL
+                    SELECT start_date + INTERVAL '1 week',
+                        end_date
+                    FROM weeks
+                    WHERE start_date < end_date
+                )
+                SELECT start_date
                 FROM weeks
-                WHERE start_date < end_date
             )
-            SELECT start_date
-            FROM weeks
+        ),
+        weekly_prs AS (
+            SELECT DATE_TRUNC('week', CAST(pr.created_at AS DATE)) AS orderedField,
+                   COUNT(DISTINCT CASE WHEN NOT COALESCE(pr.is_agent_assisted, FALSE) THEN pr.title END) AS artisanal,
+                   COUNT(DISTINCT CASE WHEN COALESCE(pr.is_agent_assisted, FALSE) THEN pr.title END) AS aiAssisted
+            FROM main_marts.fct_pull_requests pr
+            LEFT JOIN main_marts.fct_repositories rep ON full_repository_name = rep.full_name
+            ${filterClause}
+            GROUP BY DATE_TRUNC('week', CAST(pr.created_at AS DATE))
         )
+        SELECT week_starts.week_start AS orderedField,
+               COALESCE(weekly_prs.artisanal, 0) AS artisanal,
+               COALESCE(weekly_prs.aiAssisted, 0) AS aiAssisted
+        FROM week_starts
+        LEFT JOIN weekly_prs ON week_starts.week_start = weekly_prs.orderedField
+        ORDER BY orderedField;
     `
         : `
-        SELECT DATE_TRUNC('week', start_date) AS week_start
-        FROM (
-            WITH recursive weeks AS (
-                SELECT CURRENT_DATE - INTERVAL '1 year' + INTERVAL '1 week' AS start_date, 
-                    CURRENT_DATE AS end_date
-                UNION ALL
-                SELECT start_date + INTERVAL '1 week',
-                    end_date
-                FROM weeks
-                WHERE start_date < end_date
-            )
-            SELECT start_date
-            FROM weeks
+        WITH monthly_prs AS (
+            SELECT DATE_TRUNC('month', CAST(pr.created_at AS DATE)) AS orderedField,
+                   COUNT(DISTINCT CASE WHEN NOT COALESCE(pr.is_agent_assisted, FALSE) THEN pr.title END) AS artisanal,
+                   COUNT(DISTINCT CASE WHEN COALESCE(pr.is_agent_assisted, FALSE) THEN pr.title END) AS aiAssisted
+            FROM main_marts.fct_pull_requests pr
+            LEFT JOIN main_marts.fct_repositories rep ON full_repository_name = rep.full_name
+            ${filterClause}
+            GROUP BY DATE_TRUNC('month', CAST(pr.created_at AS DATE))
+        ),
+        bounds AS (
+            SELECT MIN(orderedField) AS min_month, MAX(orderedField) AS max_month
+            FROM monthly_prs
+        ),
+        month_starts AS (
+            SELECT unnest(generate_series(min_month, max_month, INTERVAL '1 month')) AS month_start
+            FROM bounds
+            WHERE min_month IS NOT NULL AND max_month IS NOT NULL
         )
+        SELECT month_starts.month_start AS orderedField,
+               COALESCE(monthly_prs.artisanal, 0) AS artisanal,
+               COALESCE(monthly_prs.aiAssisted, 0) AS aiAssisted
+        FROM month_starts
+        LEFT JOIN monthly_prs ON month_starts.month_start = monthly_prs.orderedField
+        ORDER BY orderedField;
     `;
-    const weeklyDateFilters = selectedYear
-        ? filters
-        : [...filters, { column: 'CAST(pr.created_at AS DATE)', operator: '>=', target: 'date_add(CURRENT_DATE(), INTERVAL \'-1 year\')' }];
-    const monthlyDateFilters = selectedYear
-        ? filters
-        : [...filters, { column: 'CAST(pr.created_at AS DATE)', operator: '>=', target: 'DATE_TRUNC(\'month\', CURRENT_DATE() - INTERVAL \'1 year\') + INTERVAL \'1 month\'' }];
-    const PullRequestCountByWeekQuery = `
-        SELECT DATE_TRUNC('week', CAST(pr.created_at AS DATE)) AS orderedField,
+    const secondaryChartQuery = selectedYear
+        ? `
+        SELECT DATE_TRUNC('month', CAST(pr.created_at AS DATE)) AS orderedField,
                COUNT(DISTINCT CASE WHEN NOT COALESCE(pr.is_agent_assisted, FALSE) THEN pr.title END) AS artisanal,
                COUNT(DISTINCT CASE WHEN COALESCE(pr.is_agent_assisted, FALSE) THEN pr.title END) AS aiAssisted
         FROM main_marts.fct_pull_requests pr
         LEFT JOIN main_marts.fct_repositories rep ON full_repository_name = rep.full_name
-        ${useQueryFilter(weeklyDateFilters)}
-        GROUP BY DATE_TRUNC('week', CAST(pr.created_at AS DATE))
-        ORDER BY orderedField
+        ${filterClause}
+        GROUP BY DATE_TRUNC('month', CAST(pr.created_at AS DATE))
+        ORDER BY orderedField;
+    `
+        : `
+        WITH yearly_prs AS (
+            SELECT DATE_TRUNC('year', CAST(pr.created_at AS DATE)) AS orderedField,
+                   COUNT(DISTINCT CASE WHEN NOT COALESCE(pr.is_agent_assisted, FALSE) THEN pr.title END) AS artisanal,
+                   COUNT(DISTINCT CASE WHEN COALESCE(pr.is_agent_assisted, FALSE) THEN pr.title END) AS aiAssisted
+            FROM main_marts.fct_pull_requests pr
+            LEFT JOIN main_marts.fct_repositories rep ON full_repository_name = rep.full_name
+            ${filterClause}
+            GROUP BY DATE_TRUNC('year', CAST(pr.created_at AS DATE))
+        ),
+        bounds AS (
+            SELECT MIN(orderedField) AS min_year, MAX(orderedField) AS max_year
+            FROM yearly_prs
+        ),
+        year_starts AS (
+            SELECT unnest(generate_series(min_year, max_year, INTERVAL '1 year')) AS year_start
+            FROM bounds
+            WHERE min_year IS NOT NULL AND max_year IS NOT NULL
+        )
+        SELECT year_starts.year_start AS orderedField,
+               COALESCE(yearly_prs.artisanal, 0) AS artisanal,
+               COALESCE(yearly_prs.aiAssisted, 0) AS aiAssisted
+        FROM year_starts
+        LEFT JOIN yearly_prs ON year_starts.year_start = yearly_prs.orderedField
+        ORDER BY orderedField;
     `;
     const organizationQuery = `SELECT distinct pr.author_organization AS organization FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter([starsFilter])} ORDER BY lower(pr.author_organization);`;
     const authorQuery = `SELECT distinct pr.author FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter([organizationFilter, starsFilter])} ORDER BY lower(pr.author);`;
     const ownerQuery = `SELECT distinct pr.owner FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter([authorFilter, starsFilter])} ORDER BY lower(pr.owner);`;
     const repositoryQuery = `SELECT distinct pr.repository FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter([authorFilter, ownerFilter, starsFilter])} ORDER BY lower(pr.repository)`;
     const yearQuery = `SELECT DISTINCT CAST(EXTRACT(YEAR FROM CAST(pr.created_at AS DATE)) AS VARCHAR) AS year FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter([starsFilter])} ORDER BY year DESC;`;
-    const pullRequestCountQuery = `SELECT count(*) as amount, count(*) FILTER (WHERE COALESCE(pr.is_agent_assisted, FALSE)) as aiAssisted FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter(filters)};`;
-    const repoCountQuery = `SELECT count(distinct repository) as amount FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter(filters)};`;
-    const contributorCountQuery = `SELECT count(distinct author) as amount FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter(filters)};`;
-    const weeklyPullRequestCountQuery = `
-        WITH week_starts AS (${weekStartsQuery}),
-            weekly_prs AS (${PullRequestCountByWeekQuery})
-        SELECT week_starts.week_start as orderedField,
-               COALESCE(weekly_prs.artisanal, 0) AS artisanal,
-               COALESCE(weekly_prs.aiAssisted, 0) AS aiAssisted
-        FROM week_starts
-                 LEFT JOIN weekly_prs ON week_starts.week_start = weekly_prs.orderedField
-        ORDER BY orderedField;
-    `;
-    const monthlyPullRequestCountQuery = `
-        SELECT DATE_TRUNC('month', CAST(pr.created_at AS DATE)) AS orderedField,
-               COUNT(DISTINCT CASE WHEN NOT COALESCE(pr.is_agent_assisted, FALSE) THEN pr.title END) AS artisanal,
-               COUNT(DISTINCT CASE WHEN COALESCE(pr.is_agent_assisted, FALSE) THEN pr.title END) AS aiAssisted
-        FROM main_marts.fct_pull_requests pr
-        LEFT JOIN main_marts.fct_repositories rep ON full_repository_name = rep.full_name
-         ${useQueryFilter(monthlyDateFilters)}
-        GROUP BY DATE_TRUNC('month', CAST(pr.created_at AS DATE))
-        ORDER BY orderedField;
-    `;
-    const pullRequestsPerRepoQuery = `SELECT repository AS orderedField, COUNT(DISTINCT title) AS amount FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter([...filters])} GROUP BY repository ORDER BY amount DESC LIMIT 100;`;
+    const pullRequestCountQuery = `SELECT count(*) as amount, count(*) FILTER (WHERE COALESCE(pr.is_agent_assisted, FALSE)) as aiAssisted FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${filterClause};`;
+    const repoCountQuery = `SELECT count(distinct repository) as amount FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${filterClause};`;
+    const contributorCountQuery = `SELECT count(distinct author) as amount FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${filterClause};`;
+    const pullRequestsPerRepoQuery = `SELECT repository AS orderedField, COUNT(DISTINCT title) AS amount FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${filterClause} GROUP BY repository ORDER BY amount DESC LIMIT 100;`;
 
     const { data: authors } = useQuery<{ author: string }>(authorQuery);
     const { data: organizations } = useQuery<{ organization: string }>(organizationQuery);
@@ -162,15 +191,15 @@ function Home() {
     const { data: pullRequestCount, loading: loadingPullRequests } = useQuery<PullRequestCounter>(pullRequestCountQuery);
     const { data: repositoryCount, loading: loadingRepositories } = useQuery<Counter>(repoCountQuery);
     const { data: contributorCount, loading: loadingContributors } = useQuery<Counter>(contributorCountQuery);
-    const { data: weeklyPullRequestCounts, loading: loadingWeeklyData } = useQuery<StackedOrderedCounter<Date>>(weeklyPullRequestCountQuery);
-    const { data: monthlyPullRequestCounts, loading: loadingMonthlyData } = useQuery<StackedOrderedCounter<Date>>(monthlyPullRequestCountQuery);
+    const { data: primaryChartCounts, loading: loadingPrimaryChart } = useQuery<StackedOrderedCounter<Date>>(primaryChartQuery);
+    const { data: secondaryChartCounts, loading: loadingSecondaryChart } = useQuery<StackedOrderedCounter<Date>>(secondaryChartQuery);
     const { data: pullRequestsPerRepository, loading: loadingPerRepoData } = useQuery<OrderedCounter<string>>(pullRequestsPerRepoQuery);
     const allDataLoaded = Boolean(
         pullRequestCount &&
         repositoryCount &&
         contributorCount &&
-        weeklyPullRequestCounts &&
-        monthlyPullRequestCounts &&
+        primaryChartCounts &&
+        secondaryChartCounts &&
         pullRequestsPerRepository &&
         authors &&
         organizations &&
@@ -501,24 +530,43 @@ function Home() {
                         </PlaceholderCard>
                     </Grid>
                     <Grid size={{ xs: 12, sm: 6, md: 6 }}>
-                        <PlaceholderCard title={`Pull requests per week (${selectedYear ?? 'past year'})`} loading={loadingWeeklyData}>
+                        <PlaceholderCard
+                            title={selectedYear ? `Pull requests per week (${selectedYear})` : 'Pull requests per month (all time)'}
+                            loading={loadingPrimaryChart}
+                        >
                             <ReactApexChart
                                 options={{
                                     ...stackedBarChartOptions,
+                                    plotOptions: {
+                                        ...stackedBarChartOptions.plotOptions,
+                                        bar: {
+                                            ...stackedBarChartOptions.plotOptions?.bar,
+                                            dataLabels: {
+                                                ...stackedBarChartOptions.plotOptions?.bar?.dataLabels,
+                                                total: {
+                                                    ...stackedBarChartOptions.plotOptions?.bar?.dataLabels?.total,
+                                                    enabled: Boolean(selectedYear),
+                                                },
+                                            },
+                                        },
+                                    },
                                     xaxis: {
                                         ...stackedBarChartOptions.xaxis,
-                                        categories: weeklyPullRequestCounts?.map(item => format(item.orderedField, 'dd-MM-yyyy (\'week\' II)')),
+                                        categories: primaryChartCounts?.map(item => format(
+                                            item.orderedField,
+                                            selectedYear ? 'dd-MM-yyyy (\'week\' II)' : 'MMMM yyyy'
+                                        )),
                                     }
                                 }}
                                 series={[
                                     {
                                         name: 'Artisanal',
-                                        data: weeklyPullRequestCounts?.map(item => item.artisanal) ?? [],
+                                        data: primaryChartCounts?.map(item => item.artisanal) ?? [],
                                         type: 'bar'
                                     },
                                     {
                                         name: 'AI Assisted',
-                                        data: weeklyPullRequestCounts?.map(item => item.aiAssisted) ?? [],
+                                        data: primaryChartCounts?.map(item => item.aiAssisted) ?? [],
                                         type: 'bar'
                                     }
                                 ]}
@@ -527,24 +575,30 @@ function Home() {
                         </PlaceholderCard>
                     </Grid>
                     <Grid size={{ xs: 12, sm: 6, md: 6 }}>
-                        <PlaceholderCard title={`Pull requests per month (${selectedYear ?? 'past year'})`} loading={loadingMonthlyData}>
+                        <PlaceholderCard
+                            title={selectedYear ? `Pull requests per month (${selectedYear})` : 'Pull requests per year (all time)'}
+                            loading={loadingSecondaryChart}
+                        >
                             <ReactApexChart
                                 options={{
                                     ...stackedBarChartOptions,
                                     xaxis: {
                                         ...stackedBarChartOptions.xaxis,
-                                        categories: monthlyPullRequestCounts?.map(item => format(item.orderedField, 'MMMM yyyy')),
+                                        categories: secondaryChartCounts?.map(item => format(
+                                            item.orderedField,
+                                            selectedYear ? 'MMMM yyyy' : 'yyyy'
+                                        )),
                                     }
                                 }}
                                 series={[
                                     {
                                         name: 'Artisanal',
-                                        data: monthlyPullRequestCounts?.map(item => item.artisanal) ?? [],
+                                        data: secondaryChartCounts?.map(item => item.artisanal) ?? [],
                                         type: 'bar'
                                     },
                                     {
                                         name: 'AI Assisted',
-                                        data: monthlyPullRequestCounts?.map(item => item.aiAssisted) ?? [],
+                                        data: secondaryChartCounts?.map(item => item.aiAssisted) ?? [],
                                         type: 'bar'
                                     }
                                 ]}
