@@ -927,6 +927,128 @@ def graphql_request(
         return payload
 
 
+def _rest_pull_request_node(
+    url: Any,
+    node_id: str,
+    headers: dict[str, str],
+    deadline: Optional[float],
+    max_wait_seconds: Optional[float],
+    include_commits: bool,
+) -> dict[str, Any]:
+    """Fetch a PR using the same credentials when GraphQL is IP-restricted."""
+    if not isinstance(url, str) or not re.fullmatch(
+        r"https://api\.github\.com/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pulls/[1-9][0-9]*",
+        url,
+    ):
+        raise ValueError(f"Invalid pull request API URL: {url!r}")
+    response = next(
+        paginate(
+            url, headers=headers, deadline=deadline, max_wait_seconds=max_wait_seconds
+        )
+    )
+    pr = response.json()
+    if not isinstance(pr, dict) or pr.get("node_id") != node_id:
+        raise RuntimeError(f"REST pull request identity mismatch for node {node_id}")
+    user = pr.get("user") or {}
+    if not isinstance(user, dict):
+        raise RuntimeError(f"REST pull request author unavailable for node {node_id}")
+    node: dict[str, Any] = {
+        "id": node_id,
+        "createdAt": pr.get("created_at"),
+        "author": {
+            "login": user.get("login"),
+            "id": user.get("node_id"),
+            "databaseId": user.get("id"),
+            "avatarUrl": user.get("avatar_url"),
+            "url": user.get("html_url"),
+            "isSiteAdmin": user.get("site_admin"),
+        },
+        "headRefName": (pr.get("head") or {}).get("ref"),
+        "body": pr.get("body"),
+    }
+    if include_commits:
+        commits_response = next(
+            paginate(
+                f"{url}/commits?per_page=20",
+                headers=headers,
+                deadline=deadline,
+                max_wait_seconds=max_wait_seconds,
+            )
+        )
+        commits = commits_response.json()
+        if not isinstance(commits, list):
+            raise RuntimeError(f"REST pull request commits unavailable for node {node_id}")
+        commit_nodes = []
+        for item in commits:
+            commit = item.get("commit") or {}
+            author = commit.get("author") or {}
+            github_author = item.get("author") or {}
+            commit_nodes.append({
+                "commit": {
+                    "message": commit.get("message"),
+                    "authors": {"nodes": [{
+                        "name": author.get("name"),
+                        "email": author.get("email"),
+                        "user": {"login": github_author.get("login")},
+                    }]},
+                }
+            })
+        node["commits"] = {"nodes": commit_nodes}
+    return node
+
+
+def _resolve_ip_restricted_nodes(
+    payload: dict[str, Any],
+    ids: list[str],
+    prs_df: pd.DataFrame,
+    indices: list[Any],
+    headers: dict[str, str],
+    deadline: Optional[float],
+    max_wait_seconds: Optional[float],
+    include_commits: bool = False,
+) -> list[Any]:
+    """Replace only IP-allow-list GraphQL failures with authenticated REST results."""
+    nodes = (payload.get("data") or {}).get("nodes")
+    if not isinstance(nodes, list) or len(nodes) != len(ids):
+        raise RuntimeError("Pull request metadata lookup returned incomplete results")
+    blocked: set[int] = set()
+    for error in payload.get("errors") or []:
+        path = error.get("path") if isinstance(error, dict) else None
+        extensions = error.get("extensions") if isinstance(error, dict) else None
+        if (
+            not isinstance(error, dict)
+            or error.get("type") != "FORBIDDEN"
+            or not isinstance(extensions, dict)
+            or extensions.get("ip_allow_list_failure") is not True
+            or not isinstance(path, list)
+            or len(path) < 2
+            or path[0] != "nodes"
+            or not isinstance(path[1], int)
+            or isinstance(path[1], bool)
+            or not 0 <= path[1] < len(ids)
+        ):
+            raise RuntimeError(f"Pull request metadata lookup failed: {error}")
+        blocked.add(path[1])
+    resolved = list(nodes)
+    logger = logging.getLogger(__name__)
+    for position in sorted(blocked):
+        logger.warning(
+            "GraphQL is IP-restricted for PR node %s; trying authenticated REST.",
+            ids[position],
+        )
+        if "pull_request_url" not in prs_df.columns:
+            raise ValueError("IP-restricted pull request is missing its REST URL")
+        resolved[position] = _rest_pull_request_node(
+            prs_df.at[indices[position], "pull_request_url"],
+            ids[position],
+            headers,
+            deadline,
+            max_wait_seconds,
+            include_commits,
+        )
+    return resolved
+
+
 def verify_pull_request_metadata(
     prs_df: pd.DataFrame,
     authors: set[str],
@@ -964,12 +1086,10 @@ def verify_pull_request_metadata(
             deadline=deadline,
             max_wait_seconds=max_wait_seconds,
         )
-        if payload.get("errors"):
-            raise RuntimeError(f"Pull request metadata lookup failed: {payload['errors']}")
         data = payload.get("data") or {}
-        nodes = data.get("nodes")
-        if not isinstance(nodes, list) or len(nodes) != len(batch):
-            raise RuntimeError("Pull request metadata lookup returned incomplete results")
+        nodes = _resolve_ip_restricted_nodes(
+            payload, ids, result, batch, headers, deadline, max_wait_seconds
+        )
         for index, node_id, node in zip(batch, ids, nodes):
             if not isinstance(node, dict) or node.get("id") != node_id:
                 raise RuntimeError(f"Pull request metadata unavailable for node {node_id}")
@@ -1241,7 +1361,25 @@ def enrich_pull_requests_agent_signals(
             break
 
         data = payload.get("data") or {}
-        nodes = data.get("nodes") or []
+        try:
+            nodes = _resolve_ip_restricted_nodes(
+                payload,
+                batch_node_ids,
+                prs_df,
+                batch_indices,
+                headers,
+                deadline,
+                max_wait_seconds,
+                include_commits=True,
+            )
+        except (RateLimitBudgetExceeded, requests.HTTPError) as exc:
+            logger.warning(
+                "Stopping agent enrichment during REST fallback (%s). Enriched %d/%d PRs.",
+                exc,
+                enriched_count,
+                total_candidates,
+            )
+            break
         nodes_by_id = {
             node["id"]: node
             for node in nodes
@@ -1250,28 +1388,30 @@ def enrich_pull_requests_agent_signals(
 
         for idx, node_id in zip(batch_indices, batch_node_ids):
             node = nodes_by_id.get(node_id)
-            if node is not None:
-                pr_author = (node.get("author") or {}).get("login") or ""
-                if pr_author:
-                    prs_df.at[idx, "pr_author_login"] = pr_author
-                head_ref = node.get("headRefName") or ""
-                if head_ref:
-                    prs_df.at[idx, "head_ref_name"] = head_ref
-                commit_authors = extract_commit_authors(node)
-                if commit_authors:
-                    prs_df.at[idx, "commit_authors"] = "\n".join(commit_authors)
-                coauthors = extract_co_authored_by(node)
-                if coauthors:
-                    prs_df.at[idx, "co_authored_by"] = "\n".join(coauthors)
-                tools, signals = detect_agent_attribution(node)
-                if tools:
-                    prs_df.at[idx, "agent_tools"] = _merge_csv_values(
-                        prs_df.at[idx, "agent_tools"], tools
-                    )
-                if signals:
-                    prs_df.at[idx, "agent_signals"] = _merge_csv_values(
-                        prs_df.at[idx, "agent_signals"], signals
-                    )
+            if node is None:
+                logger.warning("Agent enrichment unavailable for PR node %s; will retry.", node_id)
+                continue
+            pr_author = (node.get("author") or {}).get("login") or ""
+            if pr_author:
+                prs_df.at[idx, "pr_author_login"] = pr_author
+            head_ref = node.get("headRefName") or ""
+            if head_ref:
+                prs_df.at[idx, "head_ref_name"] = head_ref
+            commit_authors = extract_commit_authors(node)
+            if commit_authors:
+                prs_df.at[idx, "commit_authors"] = "\n".join(commit_authors)
+            coauthors = extract_co_authored_by(node)
+            if coauthors:
+                prs_df.at[idx, "co_authored_by"] = "\n".join(coauthors)
+            tools, signals = detect_agent_attribution(node)
+            if tools:
+                prs_df.at[idx, "agent_tools"] = _merge_csv_values(
+                    prs_df.at[idx, "agent_tools"], tools
+                )
+            if signals:
+                prs_df.at[idx, "agent_signals"] = _merge_csv_values(
+                    prs_df.at[idx, "agent_signals"], signals
+                )
             prs_df.at[idx, "agent_enriched_updated_at"] = str(
                 prs_df.at[idx, "updated_at"] or ""
             )

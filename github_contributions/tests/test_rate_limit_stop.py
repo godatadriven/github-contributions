@@ -1043,5 +1043,159 @@ def test_plugin_preserves_verified_data_when_metadata_budget_is_exhausted():
     fetch_repo.assert_not_called()
 
 
+def _ip_restricted_payload(nodes, position):
+    return {
+        "data": {"nodes": nodes},
+        "errors": [{
+            "type": "FORBIDDEN",
+            "path": ["nodes", position],
+            "extensions": {"ip_allow_list_failure": True},
+            "message": "IP allow list restriction",
+        }],
+    }
+
+
+def _rest_pr(node_id):
+    return {
+        "node_id": node_id,
+        "created_at": "2024-02-02T00:00:00Z",
+        "user": {
+            "login": "alice",
+            "id": 123,
+            "node_id": "U_alice",
+            "avatar_url": "https://avatars.githubusercontent.com/u/123",
+            "html_url": "https://github.com/alice",
+            "site_admin": False,
+        },
+        "head": {"ref": "copilot/fix"},
+        "body": "",
+    }
+
+
+def test_verify_metadata_uses_rest_for_only_ip_restricted_nodes(caplog):
+    df = pd.DataFrame([
+        {
+            "node_id": "PR_good",
+            "user_login": "alice",
+            "agent_signals": "",
+            "pr_author_login": "",
+            "created_at": "",
+            "pull_request_url": "https://api.github.com/repos/org/repo/pulls/1",
+        },
+        {
+            "node_id": "PR_blocked",
+            "user_login": "issue-reporter",
+            "agent_signals": "",
+            "pr_author_login": "",
+            "created_at": "",
+            "pull_request_url": "https://api.github.com/repos/org/repo/pulls/2",
+        },
+    ])
+    payload = _ip_restricted_payload([
+        {"id": "PR_good", "createdAt": "2024-01-01T00:00:00Z", "author": {"login": "alice"}},
+        None,
+    ], 1)
+    headers = {"Authorization": "Bearer example"}
+    with (
+        mock.patch("github_contributions.api.graphql_request", return_value=payload),
+        mock.patch("github_contributions.api.requests.get", return_value=_make_response(
+            json_data=_rest_pr("PR_blocked")
+        )) as get,
+    ):
+        result = api.verify_pull_request_metadata(df, {"alice"}, headers)
+    get.assert_called_once_with(
+        "https://api.github.com/repos/org/repo/pulls/2", headers=headers
+    )
+    assert list(result["user_login"]) == ["alice", "alice"]
+    assert list(result["created_at"]) == ["2024-01-01T00:00:00Z", "2024-02-02T00:00:00Z"]
+    assert list(result["pr_metadata_verified"]) == ["true", "true"]
+    assert "trying authenticated REST" in caplog.text
+
+
+def test_ip_restriction_rest_denial_is_not_bypassed():
+    df = pd.DataFrame([{
+        "node_id": "PR_blocked",
+        "user_login": "alice",
+        "agent_signals": "",
+        "pull_request_url": "https://api.github.com/repos/org/repo/pulls/2",
+    }])
+    payload = _ip_restricted_payload([None], 0)
+    headers = {"Authorization": "Bearer example"}
+    with (
+        mock.patch("github_contributions.api.graphql_request", return_value=payload),
+        mock.patch("github_contributions.api.requests.get", return_value=_make_response(
+            status_code=403, json_data={"message": "IP allow list"}
+        )) as get,
+    ):
+        with pytest.raises(requests.HTTPError):
+            api.verify_pull_request_metadata(df, {"alice"}, headers)
+    get.assert_called_once_with(
+        "https://api.github.com/repos/org/repo/pulls/2", headers=headers
+    )
+    assert "pr_metadata_verified" not in df.columns
+
+
+@pytest.mark.parametrize("url, response_id", [
+    ("https://attacker.example/repos/org/repo/pulls/2", "PR_blocked"),
+    ("https://api.github.com/repos/org/repo/pulls/2", "PR_wrong"),
+])
+def test_ip_restriction_fallback_rejects_invalid_urls_and_identities(url, response_id):
+    df = pd.DataFrame([{
+        "node_id": "PR_blocked",
+        "user_login": "alice",
+        "agent_signals": "",
+        "pull_request_url": url,
+    }])
+    with (
+        mock.patch("github_contributions.api.graphql_request", return_value=_ip_restricted_payload([None], 0)),
+        mock.patch("github_contributions.api.requests.get", return_value=_make_response(
+            json_data=_rest_pr(response_id)
+        )) as get,
+    ):
+        with pytest.raises((ValueError, RuntimeError)):
+            api.verify_pull_request_metadata(df, {"alice"}, {})
+    assert get.call_count == (0 if response_id == "PR_blocked" else 1)
+
+
+def test_agent_enrichment_uses_rest_commits_for_ip_restricted_node():
+    df = pd.DataFrame([{
+        "node_id": "PR_blocked",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "pull_request_url": "https://api.github.com/repos/org/repo/pulls/2",
+    }])
+    payload = _ip_restricted_payload([None], 0)
+    commits = [{
+        "commit": {
+            "message": "Fix issue\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
+            "author": {"name": "Alice", "email": "alice@example.com"},
+        },
+        "author": {"login": "alice"},
+    }]
+    headers = {"Authorization": "Bearer example"}
+    with (
+        mock.patch("github_contributions.api.graphql_request", return_value=payload),
+        mock.patch("github_contributions.api.requests.get", side_effect=[
+            _make_response(json_data=_rest_pr("PR_blocked")),
+            _make_response(json_data=commits),
+        ]) as get,
+    ):
+        result = api.enrich_pull_requests_agent_signals(df, headers)
+    assert get.call_args_list == [
+        mock.call("https://api.github.com/repos/org/repo/pulls/2", headers=headers),
+        mock.call("https://api.github.com/repos/org/repo/pulls/2/commits?per_page=20", headers=headers),
+    ]
+    assert result.iloc[0]["agent_tools"] == "Copilot"
+    assert result.iloc[0]["agent_signals"] == "branch_name,co_authored_by"
+    assert result.iloc[0]["agent_enriched_updated_at"] == "2026-01-01T00:00:00Z"
+
+
+def test_agent_enrichment_does_not_mark_missing_node_as_complete(caplog):
+    df = pd.DataFrame([{"node_id": "PR_missing", "updated_at": "2026-01-01T00:00:00Z"}])
+    with mock.patch("github_contributions.api.graphql_request", return_value={"data": {"nodes": [None]}}):
+        result = api.enrich_pull_requests_agent_signals(df, {})
+    assert result.iloc[0]["agent_enriched_updated_at"] == ""
+    assert "will retry" in caplog.text
+
+
 
 
