@@ -293,3 +293,303 @@ def test_fetch_author_pull_requests_skips_unsearchable_handle_422():
     assert df is None
 
 
+def test_fetch_author_pull_requests_attributes_copilot_bot_prs_to_author():
+    response = _make_response(
+        json_data={
+            "total_count": 3,
+            "items": [
+                {
+                    "id": 100,
+                    "updated_at": "2026-02-25T09:34:14Z",
+                    "user": {"login": "Copilot", "type": "Bot"},
+                },
+                {
+                    "id": 101,
+                    "updated_at": "2026-02-25T09:45:00Z",
+                    "user": {"login": "rajbos", "type": "User"},
+                },
+                {
+                    "id": 102,
+                    "updated_at": "2026-02-25T09:50:00Z",
+                    "user": {"login": "dependabot[bot]", "type": "Bot"},
+                },
+            ],
+        }
+    )
+
+    with mock.patch("github_contributions.api.requests.get", return_value=response):
+        df = api.fetch_author_pull_requests(author="rajbos", headers={})
+
+    assert list(df["user.login"]) == ["rajbos", "rajbos", "dependabot[bot]"]
+    assert df.loc[df["id"] == 100, "pr_author_login"].iloc[0] == "Copilot"
+    assert df.loc[df["id"] == 100, "agent_tools"].iloc[0] == "Copilot"
+    assert df.loc[df["id"] == 100, "agent_signals"].iloc[0] == "copilot_author"
+
+
+def test_detect_agent_attribution_signals():
+    pr_node = {
+        "id": "PR_1",
+        "headRefName": "copilot/fix-bug",
+        "body": "Generated with [Claude Code](https://claude.ai/code)",
+        "author": {"login": "alice"},
+        "commits": {
+            "nodes": [
+                {
+                    "commit": {
+                        "message": "Fix bug\n\nCo-authored-by: Claude <noreply@anthropic.com>\nCo-authored-by: Bob <bob@example.com>",
+                        "authors": {
+                            "nodes": [
+                                {"name": "Alice", "email": "alice@example.com", "user": {"login": "alice"}},
+                                {"name": "Copilot", "email": "198982749+Copilot@users.noreply.github.com", "user": {"login": "Copilot"}},
+                            ]
+                        },
+                    }
+                }
+            ]
+        },
+    }
+    tools, signals = api.detect_agent_attribution(pr_node)
+    assert tools == ["Claude Code", "Copilot"]
+    assert signals == ["branch_name", "co_authored_by", "pr_body"]
+
+
+def test_detect_agent_attribution_copilot_variants_and_coderabbit():
+    pr_node = {
+        "id": "PR_3",
+        "headRefName": "main",
+        "body": "",
+        "author": {"login": "alice"},
+        "commits": {
+            "nodes": [
+                {
+                    "commit": {
+                        "message": (
+                            "feat: stuff\n\n"
+                            "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>\n"
+                            "Co-authored-by: Copilot CLI <223556219+Copilot@users.noreply.github.com>\n"
+                            "Co-authored-by: coderabbitai[bot] <136622811+coderabbitai[bot]@users.noreply.github.com>"
+                        ),
+                        "authors": {"nodes": []},
+                    }
+                }
+            ]
+        },
+    }
+    tools, signals = api.detect_agent_attribution(pr_node)
+    assert tools == ["CodeRabbit", "Copilot"]
+    assert signals == ["co_authored_by"]
+
+
+def test_detect_agent_attribution_ignores_human_coauthors():
+    pr_node = {
+        "id": "PR_2",
+        "headRefName": "feature/human-work",
+        "body": "Normal PR description",
+        "author": {"login": "alice"},
+        "commits": {
+            "nodes": [
+                {
+                    "commit": {
+                        "message": (
+                            "Pair programming\n\n"
+                            "Co-authored-by: Bob <bob@example.com>\n"
+                            "Co-authored-by: Claude Martin <claude@example.com>\n"
+                            "Co-authored-by: Devin Smith <devin@example.com>"
+                        ),
+                        "authors": {
+                            "nodes": [
+                                {"name": "Alice", "email": "alice@example.com", "user": {"login": "alice"}},
+                                {"name": "Bob", "email": "bob@example.com", "user": {"login": "bob"}},
+                            ]
+                        },
+                    }
+                }
+            ]
+        },
+    }
+    tools, signals = api.detect_agent_attribution(pr_node)
+    assert tools == []
+    assert signals == []
+
+
+def test_graphql_request_raises_when_rate_limited_exceeds_budget():
+    future_reset = "2099-01-01T00:00:00Z"
+    rate_limited_resp = _make_response(
+        status_code=200,
+        json_data={
+            "data": {"rateLimit": {"remaining": 0, "cost": 1, "resetAt": future_reset}},
+            "errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}],
+        },
+    )
+
+    with mock.patch("github_contributions.api.requests.post", return_value=rate_limited_resp):
+        with pytest.raises(api.RateLimitBudgetExceeded):
+            api.graphql_request(
+                query="query {}",
+                variables={},
+                headers={},
+                max_wait_seconds=60,
+            )
+
+
+def test_enrich_pull_requests_retroactive_incremental_and_rate_limit_stop():
+    prs_df = pd.DataFrame(
+        [
+            {
+                "id": 1,
+                "node_id": "PR_old_already_done",
+                "updated_at": "2023-06-01T00:00:00Z",
+                "agent_tools": "",
+                "agent_signals": "",
+                "agent_enriched_updated_at": "2023-06-01T00:00:00Z",
+            },
+            {
+                "id": 2,
+                "node_id": "PR_existing_older",
+                "updated_at": "2024-02-01T00:00:00Z",
+                "agent_tools": "",
+                "agent_signals": "",
+                "agent_enriched_updated_at": "",
+            },
+            {
+                "id": 3,
+                "node_id": "PR_existing_newer",
+                "updated_at": "2026-03-01T00:00:00Z",
+                "agent_tools": "Copilot",
+                "agent_signals": "copilot_author",
+                "agent_enriched_updated_at": "",
+            },
+        ]
+    )
+
+    seen_batches: list[list[str]] = []
+
+    def fake_post(url, json=None, headers=None):
+        ids = json["variables"]["ids"]
+        seen_batches.append(ids)
+        # First batch succeeds with remaining=1 and far-future resetAt -> stops before batch 2
+        return _make_response(
+            status_code=200,
+            json_data={
+                "data": {
+                    "rateLimit": {
+                        "limit": 5000,
+                        "cost": 1,
+                        "remaining": 1,
+                        "resetAt": "2099-01-01T00:00:00Z",
+                    },
+                    "nodes": [
+                        {
+                            "id": "PR_existing_newer",
+                            "headRefName": "copilot/update-deps",
+                            "body": "",
+                            "author": {"login": "Copilot"},
+                            "commits": {
+                                "nodes": [
+                                    {
+                                        "commit": {
+                                            "message": (
+                                                "Update\n\n"
+                                                "Co-authored-by: Claude <noreply@anthropic.com>\n"
+                                                "Co-authored-by: Bob <bob@example.com>"
+                                            ),
+                                            "authors": {
+                                                "nodes": [
+                                                    {
+                                                        "name": "Copilot",
+                                                        "email": "198982749+Copilot@users.noreply.github.com",
+                                                        "user": {"login": "Copilot"},
+                                                    }
+                                                ]
+                                            },
+                                        }
+                                    }
+                                ]
+                            },
+                        }
+                    ],
+                }
+            },
+        )
+
+    with mock.patch("github_contributions.api.requests.post", side_effect=fake_post):
+        enriched = api.enrich_pull_requests_agent_signals(
+            prs_df=prs_df,
+            headers={},
+            batch_size=1,
+            max_wait_seconds=60,
+        )
+
+    # Newest un-enriched PR was processed first; already-enriched PR was skipped;
+    # older PR was deferred because GraphQL remaining hit 1 with long resetAt.
+    assert seen_batches == [["PR_existing_newer"]]
+
+    newer_row = enriched.loc[enriched["id"] == 3].iloc[0]
+    assert newer_row["pr_author_login"] == "Copilot"
+    assert newer_row["head_ref_name"] == "copilot/update-deps"
+    assert (
+        newer_row["commit_authors"]
+        == "Copilot <198982749+Copilot@users.noreply.github.com>"
+    )
+    assert newer_row["co_authored_by"] == (
+        "Bob <bob@example.com>\nClaude <noreply@anthropic.com>"
+    )
+    assert newer_row["agent_tools"] == "Claude Code,Copilot"
+    assert newer_row["agent_signals"] == "branch_name,co_authored_by,copilot_author"
+    assert newer_row["agent_enriched_updated_at"] == "2026-03-01T00:00:00Z"
+
+    older_row = enriched.loc[enriched["id"] == 2].iloc[0]
+    assert older_row["agent_enriched_updated_at"] == ""
+
+
+def test_plugin_backfills_missing_agent_columns_on_existing_duckdb():
+    old_prs_df = pd.DataFrame(
+        [
+            {
+                "id": 1,
+                "node_id": "PR_legacy",
+                "user_login": "alice",
+                "updated_at": "2024-01-01T00:00:00Z",
+                "html_url": "https://github.com/org/repo/pull/1",
+            }
+        ]
+    )
+    old_repos_df = pd.DataFrame([{"full_name": "org/repo"}])
+
+    class FakeCursor:
+        def __init__(self):
+            self._last_query = ""
+
+        def execute(self, query):
+            self._last_query = query
+            return self
+
+        def fetchall(self):
+            return [("src_pull_requests",), ("src_repositories",)]
+
+        def df(self):
+            if "src_pull_requests" in self._last_query:
+                return old_prs_df.copy()
+            return old_repos_df.copy()
+
+    class FakeConn:
+        def cursor(self):
+            return FakeCursor()
+
+    Plugin = _import_plugin_class()
+    plugin = Plugin()
+    plugin.initialize({"GITHUB_TOKEN": "test-token"})
+    plugin.configure_connection(FakeConn())
+
+    assert "pr_author_login" in plugin._duckdb_src_pull_requests_df.columns
+    assert "head_ref_name" in plugin._duckdb_src_pull_requests_df.columns
+    assert "commit_authors" in plugin._duckdb_src_pull_requests_df.columns
+    assert "co_authored_by" in plugin._duckdb_src_pull_requests_df.columns
+    assert "agent_tools" in plugin._duckdb_src_pull_requests_df.columns
+    assert "agent_signals" in plugin._duckdb_src_pull_requests_df.columns
+    assert "agent_enriched_updated_at" in plugin._duckdb_src_pull_requests_df.columns
+    assert plugin._duckdb_src_pull_requests_df["agent_enriched_updated_at"].iloc[0] == ""
+
+
+
+
