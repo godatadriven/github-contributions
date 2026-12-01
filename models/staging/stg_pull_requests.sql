@@ -164,3 +164,4 @@ select
     cast(agent_signals as varchar) as agent_signals,
     cast(agent_enriched_updated_at as varchar) as agent_enriched_updated_at,
 from {{ ref("src_deduplicated_pull_requests") }}
+where pr_metadata_verified in ('true', 'retry')

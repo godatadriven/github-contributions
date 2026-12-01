@@ -1006,7 +1006,7 @@ def _resolve_ip_restricted_nodes(
     deadline: Optional[float],
     max_wait_seconds: Optional[float],
     include_commits: bool = False,
-) -> list[Any]:
+) -> tuple[list[Any], set[int]]:
     """Replace only IP-allow-list GraphQL failures with authenticated REST results."""
     nodes = (payload.get("data") or {}).get("nodes")
     if not isinstance(nodes, list) or len(nodes) != len(ids):
@@ -1030,6 +1030,7 @@ def _resolve_ip_restricted_nodes(
             raise RuntimeError(f"Pull request metadata lookup failed: {error}")
         blocked.add(path[1])
     resolved = list(nodes)
+    deferred: set[int] = set()
     logger = logging.getLogger(__name__)
     for position in sorted(blocked):
         logger.warning(
@@ -1038,15 +1039,25 @@ def _resolve_ip_restricted_nodes(
         )
         if "pull_request_url" not in prs_df.columns:
             raise ValueError("IP-restricted pull request is missing its REST URL")
-        resolved[position] = _rest_pull_request_node(
-            prs_df.at[indices[position], "pull_request_url"],
-            ids[position],
-            headers,
-            deadline,
-            max_wait_seconds,
-            include_commits,
-        )
-    return resolved
+        try:
+            resolved[position] = _rest_pull_request_node(
+                prs_df.at[indices[position], "pull_request_url"],
+                ids[position],
+                headers,
+                deadline,
+                max_wait_seconds,
+                include_commits,
+            )
+        except requests.HTTPError as exc:
+            if exc.response is None or exc.response.status_code != 403:
+                raise
+            logger.warning(
+                "REST also denied access to IP-restricted PR node %s; deferring it for retry.",
+                ids[position],
+            )
+            resolved[position] = None
+            deferred.add(position)
+    return resolved, deferred
 
 
 def verify_pull_request_metadata(
@@ -1087,10 +1098,12 @@ def verify_pull_request_metadata(
             max_wait_seconds=max_wait_seconds,
         )
         data = payload.get("data") or {}
-        nodes = _resolve_ip_restricted_nodes(
+        nodes, deferred = _resolve_ip_restricted_nodes(
             payload, ids, result, batch, headers, deadline, max_wait_seconds
         )
-        for index, node_id, node in zip(batch, ids, nodes):
+        for position, (index, node_id, node) in enumerate(zip(batch, ids, nodes)):
+            if position in deferred:
+                continue
             if not isinstance(node, dict) or node.get("id") != node_id:
                 raise RuntimeError(f"Pull request metadata unavailable for node {node_id}")
             author = node.get("author") or {}
@@ -1152,10 +1165,11 @@ def verify_pull_request_metadata(
             )
 
     tracked = result["user_login"].astype("string").str.lower().isin(authors)
-    excluded = int((~tracked).sum())
+    verified = result["pr_metadata_verified"].fillna("").isin(["true", "retry"])
+    excluded = int((verified & ~tracked).sum())
     if excluded:
         logger.warning("Excluding %d PR(s) not attributed to a tracked author.", excluded)
-    return result.loc[tracked].copy()
+    return result.loc[~verified | tracked].copy()
 
 
 def _match_agent_coauthor(text: str) -> list[str]:
@@ -1310,6 +1324,8 @@ def enrich_pull_requests_agent_signals(
     enriched_series = prs_df["agent_enriched_updated_at"].fillna("").astype(str)
 
     needs_enrichment = (node_ids_series != "") & (enriched_series != updated_series)
+    if "pr_metadata_verified" in prs_df.columns:
+        needs_enrichment &= prs_df["pr_metadata_verified"].fillna("") == "true"
     if since:
         needs_enrichment = needs_enrichment & (updated_series >= since)
 
@@ -1362,7 +1378,7 @@ def enrich_pull_requests_agent_signals(
 
         data = payload.get("data") or {}
         try:
-            nodes = _resolve_ip_restricted_nodes(
+            nodes, _ = _resolve_ip_restricted_nodes(
                 payload,
                 batch_node_ids,
                 prs_df,
