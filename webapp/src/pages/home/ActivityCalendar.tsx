@@ -1,5 +1,5 @@
 import { Box, Typography, useTheme } from '@mui/material';
-import { DailyPullRequests, buildActivityCalendar } from './activityCalendar.ts';
+import { DailyPullRequests, buildActivityCalendar, getIsoWeek } from './activityCalendar.ts';
 import { useMemo } from 'react';
 
 const DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
@@ -38,21 +38,28 @@ function ActivityCalendar({ data, selectedYear }: ActivityCalendarProps) {
             <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
                 {selectedYear
                     ? 'Pull requests created each day.'
-                    : 'Pull requests created, summed across years by weekday and week of the year. Week 1 contains January 1.'}
+                    : 'Pull requests created, summed across ISO week-years by weekday and ISO week. ISO week 1 contains January 4.'}
             </Typography>
             <Box sx={{ overflowX: 'auto', mt: 1 }}>
                 <Box component="table" aria-label="Pull request activity calendar" sx={{ borderSpacing: '3px', tableLayout: 'fixed' }}>
                     <thead>
                         <tr>
                             <th scope="col" />
-                            {weeks.map((_, week) => (
-                                <Box component="th" scope="col" key={week} aria-label={`Week ${week + 1}`}
-                                    sx={{ position: 'relative', height: 20, minWidth: 12, textAlign: 'left', fontSize: 11, fontWeight: 'normal', color: 'text.secondary' }}>
-                                    <Box component="span" sx={{ position: 'absolute', bottom: 0, left: 0, whiteSpace: 'nowrap' }}>
-                                        {selectedYear ? monthLabels.find(month => month.week === week)?.name : (week % 4 === 0 ? week + 1 : '')}
+                            {weeks.map((_, week) => {
+                                const weekDate = selectedYear
+                                    ? new Date(Date.UTC(Number(selectedYear), 0, 1 + week * 7 - startDay)).toISOString().slice(0, 10)
+                                    : undefined;
+                                const isoWeek = weekDate ? getIsoWeek(weekDate) : undefined;
+                                const weekLabel = isoWeek ? `ISO week ${isoWeek.week}, ${isoWeek.year}` : `ISO week ${week + 1}`;
+                                return (
+                                    <Box component="th" scope="col" key={week} aria-label={weekLabel} title={weekLabel}
+                                        sx={{ position: 'relative', height: 20, minWidth: 12, textAlign: 'left', fontSize: 11, fontWeight: 'normal', color: 'text.secondary' }}>
+                                        <Box component="span" sx={{ position: 'absolute', bottom: 0, left: 0, whiteSpace: 'nowrap' }}>
+                                            {selectedYear ? monthLabels.find(month => month.week === week)?.name : (week % 4 === 0 ? week + 1 : '')}
+                                        </Box>
                                     </Box>
-                                </Box>
-                            ))}
+                                );
+                            })}
                         </tr>
                     </thead>
                     <tbody>
@@ -69,7 +76,7 @@ function ActivityCalendar({ data, selectedYear }: ActivityCalendarProps) {
                                         ? 'No date in this period'
                                         : selectedYear
                                             ? `${cell.dates[0]}: ${cell.count} pull requests`
-                                            : `Week ${weekIndex + 1}, ${day}: ${cell.count} pull requests across ${cell.dates.length} years`;
+                                            : `ISO week ${weekIndex + 1}, ${day}: ${cell.count} pull requests across ${cell.dates.length} ISO week-years`;
                                     return (
                                         <Box component="td" key={weekIndex} title={label} aria-label={label}
                                             sx={{ width: 12, minWidth: 12, height: 12, p: 0, borderRadius: '2px',

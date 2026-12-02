@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { buildActivityCalendar } from './activityCalendar.ts';
+import { buildActivityCalendar, getIsoWeek } from './activityCalendar.ts';
 import test from 'node:test';
 
 test('places days on Monday-based weeks and leaves future days blank', () => {
@@ -10,15 +10,26 @@ test('places days on Monday-based weeks and leaves future days blank', () => {
     assert.equal(weeks.length, 53);
 });
 
-test('sums aligned week and weekday cells across years', () => {
+test('sums ISO weeks across calendar year boundaries', () => {
     const weeks = buildActivityCalendar([
-        { activityDate: '2023-01-01', amount: 2 },
-        { activityDate: '2024-01-07', amount: 3 },
+        { activityDate: '2019-12-30', amount: 2 },
+        { activityDate: '2021-01-04', amount: 3 },
+        { activityDate: '2021-01-01', amount: 5 },
+        { activityDate: '2024-12-30', amount: 6 },
         { activityDate: '2024-02-29', amount: 4 },
     ], undefined, '2024-12-31');
-    assert.equal(weeks[0][6].count, 5);
-    assert.deepEqual(weeks[0][6].dates, ['2023-01-01', '2024-01-07']);
+    assert.equal(weeks.length, 53);
+    assert.equal(weeks[0][0].count, 11);
+    assert.deepEqual(weeks[0][0].dates, ['2019-12-30', '2021-01-04', '2024-01-01', '2024-12-30']);
+    assert.equal(weeks[52][4].count, 5);
     assert.equal(weeks[8][3].count, 4);
+});
+
+test('identifies ISO week-years at both ends of a calendar year', () => {
+    assert.deepEqual(getIsoWeek('2021-01-01'), { year: 2020, week: 53 });
+    assert.deepEqual(getIsoWeek('2021-01-04'), { year: 2021, week: 1 });
+    assert.deepEqual(getIsoWeek('2024-12-30'), { year: 2025, week: 1 });
+    assert.deepEqual(getIsoWeek('2023-01-01'), { year: 2022, week: 52 });
 });
 
 test('supports leap years that span 54 Monday-based weeks', () => {
