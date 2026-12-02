@@ -5,6 +5,8 @@ import { QueryFilter, useQueryFilter } from '../../hooks/useQueryFilter.ts';
 import { runQuery, useDuckDb } from 'duckdb-wasm-kit';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
+import ActivityCalendar from './ActivityCalendar.tsx';
+import { DailyPullRequests } from './activityCalendar.ts';
 import PlaceholderCard from '../../components/PlaceHolderCard.tsx';
 import ReactApexChart from 'react-apexcharts';
 import SelectBox from '../../components/SelectBox.tsx';
@@ -179,6 +181,7 @@ function Home() {
     const repositoryQuery = `SELECT distinct pr.repository FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter([authorFilter, ownerFilter, starsFilter])} ORDER BY lower(pr.repository)`;
     const yearQuery = `SELECT DISTINCT CAST(EXTRACT(YEAR FROM CAST(pr.created_at AS DATE)) AS VARCHAR) AS year FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${useQueryFilter([starsFilter])} ORDER BY year DESC;`;
     const pullRequestCountQuery = `SELECT count(*) as amount, count(*) FILTER (WHERE COALESCE(pr.is_agent_assisted, FALSE)) as aiAssisted FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${filterClause};`;
+    const activityQuery = `SELECT CAST(CAST(pr.created_at AS DATE) AS VARCHAR) AS activityDate, count(*) AS amount FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${filterClause} GROUP BY CAST(pr.created_at AS DATE) ORDER BY activityDate;`;
     const repoCountQuery = `SELECT count(distinct repository) as amount FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${filterClause};`;
     const contributorCountQuery = `SELECT count(distinct author) as amount FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${filterClause};`;
     const pullRequestsPerRepoQuery = `SELECT repository AS orderedField, COUNT(DISTINCT title) AS amount FROM main_marts.fct_pull_requests pr LEFT JOIN main_marts.fct_repositories rep ON pr.full_repository_name = rep.full_name ${filterClause} GROUP BY repository ORDER BY amount DESC LIMIT 100;`;
@@ -189,6 +192,7 @@ function Home() {
     const { data: owners } = useQuery<{ owner: string }>(ownerQuery);
     const { data: years } = useQuery<{ year: string }>(yearQuery);
     const { data: pullRequestCount, loading: loadingPullRequests } = useQuery<PullRequestCounter>(pullRequestCountQuery);
+    const { data: activity, loading: loadingActivity, error: activityError } = useQuery<DailyPullRequests>(activityQuery);
     const { data: repositoryCount, loading: loadingRepositories } = useQuery<Counter>(repoCountQuery);
     const { data: contributorCount, loading: loadingContributors } = useQuery<Counter>(contributorCountQuery);
     const { data: primaryChartCounts, loading: loadingPrimaryChart } = useQuery<StackedOrderedCounter<Date>>(primaryChartQuery);
@@ -527,6 +531,13 @@ function Home() {
                     <Grid size={{ xs: 12, sm: 6, md: 4 }}>
                         <PlaceholderCard title="Total Contributors" loading={loadingContributors}>
                             <Typography variant="h4">{contributorCount?.[0].amount}</Typography>
+                        </PlaceholderCard>
+                    </Grid>
+                    <Grid size={{ xs: 12 }}>
+                        <PlaceholderCard title={selectedYear ? `Pull request activity (${selectedYear})` : 'Pull request activity (all years)'} loading={loadingActivity}>
+                            {activityError
+                                ? <Typography color="error">Unable to load pull request activity.</Typography>
+                                : activity && <ActivityCalendar data={activity} selectedYear={selectedYear} />}
                         </PlaceholderCard>
                     </Grid>
                     <Grid size={{ xs: 12, sm: 6, md: 6 }}>
