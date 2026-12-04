@@ -52,7 +52,7 @@ jobs:
         run: npm run build
 
       - name: Download duckdb
-        uses: dawidd6/action-download-artifact@v21
+        uses: dawidd6/action-download-artifact@v28
         with:
           name: ${{ env.DUCKDB_PATH }}
           workflow: dbt.yml
