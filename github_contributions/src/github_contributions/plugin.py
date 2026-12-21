@@ -1,6 +1,7 @@
 import functools
 import logging
 import os
+import re
 import sys
 import time
 from typing import Any
@@ -71,9 +72,24 @@ def extract_repositories_from_pull_requests(pull_requests: pd.DataFrame) -> list
     list[str] :
         The repositories
     """
-    regex_pattern = "^https:\/\/github\.com\/((.+)\/(.+))\/pull\/\d+$"
-    repositories = pull_requests["html_url"].str.extract(regex_pattern)[0].unique()
-    return repositories
+    regex_pattern = r"^https://github\.com/([^/]+/[^/]+)/pull/\d+$"
+    repositories = pull_requests["html_url"].str.extract(regex_pattern, expand=False)
+    return repositories.dropna().unique().tolist()
+
+
+def _update_repository_urls(
+    prs: pd.DataFrame, repositories: pd.DataFrame, repository_ids: dict[str, int]
+) -> None:
+    """Resolve cached names and GitHub redirects against the final name for each ID."""
+    names = dict(zip(repositories["id"], repositories["full_name"]))
+    url_columns = [col for col in prs if col == "url" or col.endswith("_url")]
+    for old_name in repository_ids.keys() - set(names.values()):
+        new_name = names[repository_ids[old_name]]
+        affected = prs["html_url"].str.startswith(f"https://github.com/{old_name}/pull/", na=False)
+        pattern = rf"^(https://(?:github\.com|api\.github\.com/repos)/){re.escape(old_name)}(?=/|$)"
+        prs.loc[affected, url_columns] = prs.loc[affected, url_columns].replace(
+            pattern, rf"\g<1>{new_name}", regex=True
+        )
 
 
 class Plugin(BasePlugin):
@@ -121,7 +137,6 @@ class Plugin(BasePlugin):
 
         self.logger = setup_logger(info=log_info, debug=log_debug)
         self.headers = frozendict.frozendict(github_api.create_headers(github_token))
-        self.repositories = None
         self._stopped_early = False
         self._repositories_df = None
         self._initital_configure_connection_execution = True
@@ -270,7 +285,24 @@ class Plugin(BasePlugin):
                 login.lower(): updated_at for login, updated_at in updates.items()
             }
         repos_df = self._duckdb_src_repositories_df
-        known_repos = set(repos_df["full_name"].dropna().tolist())
+        repository_ids = dict(zip(repos_df["full_name"], repos_df["id"]))
+
+        def fetch_missing_repositories(verified: pd.DataFrame) -> None:
+            nonlocal repos_df
+            for repo in sorted(extract_repositories_from_pull_requests(verified)):
+                if repo in repository_ids:
+                    continue
+                repo_df = github_api.fetch_single_repository(
+                    repository=repo,
+                    headers=self.headers,
+                    deadline=self._deadline,
+                    max_wait_seconds=self._max_wait_seconds,
+                )
+                repos_df = github_api._prep_and_concat_dfs(repos_df, repo_df)
+                repo_id = repo_df["id"].item()
+                repository_ids[repo] = repo_id
+                repository_ids[repo_df["full_name"].item()] = repo_id
+
         known_pr_updates: dict[Any, str] = {}
         if not prs_df.empty and "id" in prs_df.columns and "updated_at" in prs_df.columns:
             known_pr_updates = dict(
@@ -360,25 +392,7 @@ class Plugin(BasePlugin):
                     verified_page = page_df[
                         page_df["pr_metadata_verified"].isin(["true", "retry"])
                     ]
-                    page_repos = extract_repositories_from_pull_requests(verified_page)
-                    missing_repos = sorted(
-                        repo
-                        for repo in page_repos
-                        if pd.notna(repo) and repo not in known_repos
-                    )
-                    for repo in missing_repos:
-                        repo_df = github_api.fetch_single_repository(
-                            repository=repo,
-                            headers=self.headers,
-                            deadline=self._deadline,
-                            max_wait_seconds=self._max_wait_seconds,
-                        )
-                        repos_df = github_api._prep_and_concat_dfs(repos_df, repo_df)
-                        known_repos.add(repo)
-                        if "full_name" in repo_df.columns:
-                            known_repos.update(
-                                repo_df["full_name"].dropna().tolist()
-                            )
+                    fetch_missing_repositories(verified_page)
                     prs_df = github_api._prep_and_concat_dfs(prs_df, page_df)
                     if "id" in page_df.columns and "updated_at" in page_df.columns:
                         for pr_id, updated_at in zip(
@@ -414,50 +428,23 @@ class Plugin(BasePlugin):
             blocked_organizations=blocked_organizations,
         )
 
+        # Restored PRs may have become verified without appearing on a search page.
+        if not self._stopped_early:
+            verified_prs = prs_df[prs_df["pr_metadata_verified"].isin(["true", "retry"])]
+            try:
+                fetch_missing_repositories(verified_prs)
+            except github_api.RateLimitBudgetExceeded as exc:
+                self.logger.warning("Stopping repository fetch early (%s).", exc)
+                self._stopped_early = True
+
+        _update_repository_urls(prs_df, repos_df, repository_ids)
         self._repositories_df = repos_df
-        verified_prs = prs_df[prs_df["pr_metadata_verified"].isin(["true", "retry"])]
-        self.repositories = extract_repositories_from_pull_requests(verified_prs)
         return prs_df
 
     def _repositories_to_df(self):
-        """
-        Fetches any remaining repositories not already loaded with pull requests
-        and returns a pandas dataframe.
-
-        Returns
-        -------
-        out - pd.DataFrame
-        """
-        base_repos_df = (
+        """Return the repositories resolved before the PR source was materialized."""
+        return (
             self._repositories_df
             if self._repositories_df is not None
             else self._duckdb_src_repositories_df
         )
-        if self.repositories is None:
-            return base_repos_df
-
-        existing_full_names = set(base_repos_df["full_name"].dropna().tolist())
-        filtered_repositories = {
-            repo
-            for repo in self.repositories
-            if pd.notna(repo) and repo not in existing_full_names
-        }
-        if not filtered_repositories:
-            return base_repos_df
-
-        if self._stopped_early:
-            self.logger.warning(
-                "Skipping %d remaining repository fetch(es) because fetch budget/rate limit was reached.",
-                len(filtered_repositories),
-            )
-            return base_repos_df
-
-        df = self.methods["repositories"](
-            initial_df=base_repos_df,
-            repositories=filtered_repositories,
-            headers=self.headers,
-            deadline=self._deadline,
-            max_wait_seconds=self._max_wait_seconds,
-        )
-        self._repositories_df = df
-        return df
