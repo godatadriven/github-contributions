@@ -194,6 +194,49 @@ def test_plugin_keeps_prs_and_repos_consistent_on_early_stop():
     assert list(repos_df.columns) == DEFAULT_REPO_COLUMNS
 
 
+@pytest.mark.parametrize("cached_name", ["old/repo", "new/renamed"])
+def test_plugin_resolves_cached_and_redirected_repository_names(cached_name):
+    Plugin = _import_plugin_class()
+    plugin = Plugin()
+    plugin.initialize({})
+    plugin._duckdb_src_repositories_df = pd.DataFrame([
+        {"id": 42, "full_name": cached_name},
+        {"id": 43, "full_name": "old/repo-extra"},
+    ])
+
+    def pr(number, repo):
+        api_url = f"https://api.github.com/repos/{repo}"
+        return {
+            **dict.fromkeys(DEFAULT_PR_COLUMNS, ""),
+            "id": number, "user_login": "alice", "pr_metadata_verified": "true",
+            "html_url": f"https://github.com/{repo}/pull/{number}",
+            "repository_url": api_url, "url": f"{api_url}/issues/{number}",
+            "pull_request_url": f"{api_url}/pulls/{number}",
+            "body": "See https://github.com/old/repo/pull/1",
+        }
+
+    plugin._duckdb_src_pull_requests_df = pd.DataFrame([
+        pr(1, "old/repo"), pr(2, "old/repo-extra"),
+    ])
+    page = pd.DataFrame([pr(3, "new/renamed")])
+    with (
+        mock.patch.object(api, "iter_author_pull_requests", return_value=iter([page])),
+        mock.patch.object(api, "fetch_single_repository", return_value=pd.DataFrame([
+            {"id": 42, "full_name": "new/renamed"},
+        ])) as fetch,
+        mock.patch.object(api, "enrich_pull_requests_agent_signals", side_effect=lambda prs_df, **kwargs: prs_df),
+    ):
+        prs = plugin._pull_requests_to_df({"alice"})
+        repos = plugin._repositories_to_df()
+
+    fetch.assert_called_once()
+    assert fetch.call_args.kwargs["repository"] == ("new/renamed" if cached_name == "old/repo" else "old/repo")
+    assert sorted(repos["full_name"]) == ["new/renamed", "old/repo-extra"]
+    assert prs.to_dict("records") == [
+        pr(1, "new/renamed"), pr(2, "old/repo-extra"), pr(3, "new/renamed"),
+    ]
+
+
 def test_fetch_author_pull_requests_paginates_across_search_windows():
     requested_urls: list[str] = []
 
@@ -1531,6 +1574,7 @@ def test_plugin_shares_restriction_across_pages_and_enrichment_but_not_runs():
     Plugin = _import_plugin_class()
     plugin = Plugin()
     plugin.initialize({})
+    plugin._duckdb_src_repositories_df = pd.DataFrame([{"id": 1, "full_name": "org/old"}])
     plugin._duckdb_src_pull_requests_df = pd.DataFrame([{
         **{col: "" for col in DEFAULT_PR_COLUMNS},
         "id": 3, "node_id": "PR_previously_verified", "user_login": "alice",
@@ -1698,6 +1742,7 @@ def test_plugin_watermarks_ignore_deferred_prs():
     Plugin = _import_plugin_class()
     plugin = Plugin()
     plugin.initialize({})
+    plugin._duckdb_src_repositories_df = pd.DataFrame([{"id": 1, "full_name": "org/good"}])
     plugin._duckdb_src_pull_requests_df = pd.DataFrame([
         {
             **{col: "" for col in DEFAULT_PR_COLUMNS},
