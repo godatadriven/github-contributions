@@ -93,6 +93,58 @@ def test_paginate_stops_immediately_when_deadline_reached():
         mock_get.assert_not_called()
 
 
+def test_paginate_retries_disconnected_next_page():
+    first = _make_response(headers={"Link": '<https://api.github.com/page2>; rel="next"'})
+    second = _make_response()
+    with (
+        mock.patch("github_contributions.api.requests.get", side_effect=[
+            first, requests.ConnectionError("Remote end closed connection"), second,
+        ]) as get,
+        mock.patch("github_contributions.api.time.sleep") as sleep,
+    ):
+        assert list(api.paginate("https://api.github.com/page1")) == [first, second]
+    assert [call.args[0] for call in get.call_args_list] == [
+        "https://api.github.com/page1", "https://api.github.com/page2",
+        "https://api.github.com/page2",
+    ]
+    sleep.assert_called_once_with(1)
+
+
+def test_graphql_retries_timeout():
+    response = _make_response(json_data={"data": {"nodes": []}})
+    with (
+        mock.patch("github_contributions.api.requests.post", side_effect=[
+            requests.Timeout("timeout"), response,
+        ]) as post,
+        mock.patch("github_contributions.api.time.sleep"),
+    ):
+        assert api.graphql_request("query", {"ids": []}, {}) == {"data": {"nodes": []}}
+    assert post.call_count == 2
+    assert post.call_args_list[0] == post.call_args_list[1]
+
+
+def test_connection_retries_are_bounded_and_propagate_failure():
+    with (
+        mock.patch("github_contributions.api.requests.get", side_effect=requests.ConnectionError("offline")) as get,
+        mock.patch("github_contributions.api.time.sleep") as sleep,
+        pytest.raises(requests.ConnectionError, match="offline"),
+    ):
+        list(api.paginate("https://api.github.com/test"))
+    assert get.call_count == 4
+    assert sleep.call_args_list == [mock.call(1), mock.call(2), mock.call(4)]
+
+
+def test_connection_retry_respects_deadline():
+    with (
+        mock.patch("github_contributions.api.requests.get", side_effect=requests.ConnectionError("offline")) as get,
+        mock.patch("github_contributions.api.time.sleep") as sleep,
+        pytest.raises(api.RateLimitBudgetExceeded, match="GitHub API retry"),
+    ):
+        list(api.paginate("https://api.github.com/test", deadline=time.monotonic() + 0.5))
+    get.assert_called_once()
+    sleep.assert_not_called()
+
+
 def test_sort_authors_prioritizes_unfetched_then_stalest():
     authors = {"charlie", "alice", "bob", "dave"}
     updates = {

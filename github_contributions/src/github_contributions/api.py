@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 import logging
 import re
 import time
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 import pandas as pd
 import requests
 from requests.models import Response
@@ -161,6 +161,34 @@ class RateLimitBudgetExceeded(Exception):
     """Raised when a rate-limit wait or request would exceed the allowed budget."""
 
 
+def _request_with_retries(
+    request: Callable[..., Response],
+    url: str,
+    deadline: Optional[float] = None,
+    **request_arguments: Any,
+) -> Response:
+    """Retry transient connection failures without hiding a persistent failure."""
+    logger = logging.getLogger(__name__)
+    for attempt in range(4):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise RateLimitBudgetExceeded(
+                "Runtime budget exceeded before starting request"
+            )
+        try:
+            return request(url, **request_arguments)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if attempt == 3:
+                raise
+            wait_time = 2 ** attempt
+            logger.warning(
+                "GitHub API connection failed (%s); retrying in %s seconds",
+                exc,
+                wait_time,
+            )
+            _sleep_within_budget(wait_time, "GitHub API retry", deadline=deadline)
+    raise AssertionError("unreachable")
+
+
 def _is_rate_limit_response(response: Response) -> bool:
     """Return True if the HTTP response indicates a primary or secondary rate limit."""
     if response.status_code == 429:
@@ -272,7 +300,9 @@ def paginate(
                 "Runtime budget exceeded before starting next request"
             )
         logger.debug(f"Doing request towards: {url}")
-        response = requests.get(url, **request_arguments)
+        response = _request_with_retries(
+            requests.get, url, deadline=deadline, **request_arguments
+        )
         while not response.ok:
             wait_for_rate_limit_to_reset(
                 response,
@@ -283,7 +313,9 @@ def paginate(
                 raise RateLimitBudgetExceeded(
                     "Runtime budget exceeded before retrying request"
                 )
-            response = requests.get(url, **request_arguments)
+            response = _request_with_retries(
+                requests.get, url, deadline=deadline, **request_arguments
+            )
 
         yield response
 
@@ -876,8 +908,9 @@ def graphql_request(
                 "Runtime budget exceeded before starting GraphQL request"
             )
         logger.debug("Doing GraphQL request towards: %s", GITHUB_GRAPHQL_URL)
-        response = requests.post(
-            GITHUB_GRAPHQL_URL, json=body, headers=dict(headers)
+        response = _request_with_retries(
+            requests.post, GITHUB_GRAPHQL_URL, deadline=deadline,
+            json=body, headers=dict(headers)
         )
         if not response.ok:
             wait_for_rate_limit_to_reset(
